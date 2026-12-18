@@ -17,8 +17,9 @@ import LeanSearch.Build
 import LeanSearch.Refresh
 import LeanSearch.GitHub
 import LeanSearch.Query
+import LeanSearch.Net
 import LeanSearch.Server
 
 namespace LeanSearch
-def version : String := "1.6.0"
+def version : String := "2.0.0"
 end LeanSearch

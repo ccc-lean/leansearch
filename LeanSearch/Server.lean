@@ -2,11 +2,13 @@ import Lean.Data.Json
 import Std.Internal.UV.TCP
 import LeanSearch.Query
 import LeanSearch.GitHub
+import LeanSearch.Net
 
 /-!
 # HTTP 搜尋 API
 
-一個很小的 HTTP/1.1 伺服器（只收 GET、HEAD，每次回應後關閉連線），用 Lean 內建的 libuv TCP。
+一個很小的 HTTP/1.1 伺服器（只收 GET、HEAD，每次回應後關閉連線）。Linux 上用 epoll 工作執行緒（`c/net.c`），
+其他平台用 Lean 內建的 libuv TCP。
 
 | 路徑 | 回傳 |
 |---|---|
@@ -72,7 +74,7 @@ structure HttpResponse where
   deriving Inhabited
 
 def statusText : Nat → String
-  | 200 => "OK" | 400 => "Bad HttpRequest" | 404 => "Not Found" | 405 => "Method Not Allowed"
+  | 200 => "OK" | 400 => "Bad Request" | 404 => "Not Found" | 405 => "Method Not Allowed"
   | 413 => "Payload Too Large" | 500 => "Internal Server Error" | _ => "Unknown"
 
 def HttpResponse.render (r : HttpResponse) (head := false) : ByteArray :=
@@ -286,7 +288,27 @@ structure ServerConfig where
   /-- 處理這麼多個連線後就停（測試用）；`none` 是一直跑。 -/
   maxConns : Option Nat := none
 
-/-- 處理一個連線：讀請求開頭、處理、回應、關閉。 -/
+/-- 由讀到的請求開頭（`hdrEnd` 是開頭結束的位置，沒讀完是 `none`）算出要送回的位元組。libuv 和 epoll 兩種伺服器共用。 -/
+def respondBytes (getEngine : IO Engine) (cfg : ServerConfig) (buf : ByteArray) (hdrEnd : Option Nat) : IO ByteArray := do
+  let resp ← match hdrEnd with
+    | none =>
+      if buf.size > cfg.maxHeader then pure (errorResponse 413 "請求開頭太長")
+      else pure (errorResponse 400 "請求不完整")
+    | some i =>
+      match String.fromUTF8? (buf.extract 0 i) with
+      | none => pure (errorResponse 400 "請求不是 UTF-8")
+      | some head =>
+        match parseRequest head with
+        | .error msg => pure (errorResponse 400 msg)
+        | .ok req =>
+          let resp ← try handle (← getEngine) req
+            catch err => pure (errorResponse 500 (toString err))
+          if cfg.log then IO.eprintln s!"{req.method} {req.target} {resp.status}"
+          pure resp
+  let head := buf.size ≥ 4 && buf.extract 0 4 == "HEAD".toUTF8
+  return resp.render head
+
+/-- 處理一個連線（libuv）：讀請求開頭、處理、回應、關閉。 -/
 def serveConn (getEngine : IO Engine) (cfg : ServerConfig) (c : TCP.Socket) : IO Unit := do
   try
     let mut buf : ByteArray := .empty
@@ -297,29 +319,14 @@ def serveConn (getEngine : IO Engine) (cfg : ServerConfig) (c : TCP.Socket) : IO
       | some chunk =>
         buf := buf ++ chunk
         hdrEnd := findHeaderEnd buf
-    let resp ← match hdrEnd with
-      | none =>
-        if buf.size > cfg.maxHeader then pure (errorResponse 413 "請求開頭太長")
-        else pure (errorResponse 400 "請求不完整")
-      | some i =>
-        match String.fromUTF8? (buf.extract 0 i) with
-        | none => pure (errorResponse 400 "請求不是 UTF-8")
-        | some head =>
-          match parseRequest head with
-          | .error msg => pure (errorResponse 400 msg)
-          | .ok req =>
-            let resp ← try handle (← getEngine) req
-              catch err => pure (errorResponse 500 (toString err))
-            if cfg.log then IO.eprintln s!"{req.method} {req.target} {resp.status}"
-            pure resp
-    let head := buf.size ≥ 4 && buf.extract 0 4 == "HEAD".toUTF8
-    let _ ← await (← c.send #[resp.render head])
+    let out ← respondBytes getEngine cfg buf hdrEnd
+    let _ ← await (← c.send #[out])
     let _ ← await (← c.shutdown)
   catch err =>
     if cfg.log then IO.eprintln s!"連線錯誤：{err}"
   c.close
 
-/-- 開始聽 `host:port`，一直跑下去（或處理完 `maxConns` 個連線）。每個連線用一個執行緒處理。 -/
+/-- 開始聽 `host:port`，一直跑下去（或處理完 `maxConns` 個連線）。用 libuv，每個連線一個執行緒。 -/
 def runServer (getEngine : IO Engine) (cfg : ServerConfig) (onReady : IO Unit := pure ()) : IO Unit := do
   let some ip := IPv4Addr.ofString cfg.host
     | throw <| IO.userError s!"只支援 IPv4 位址：{cfg.host}"
@@ -335,5 +342,117 @@ def runServer (getEngine : IO Engine) (cfg : ServerConfig) (onReady : IO Unit :=
     if cfg.maxConns.isSome then serveConn getEngine cfg c
     else let _ ← IO.asTask (serveConn getEngine cfg c) (prio := .dedicated)
   s.close
+
+/-! ## epoll 伺服器（Linux）
+
+所有工作執行緒共用一個監聽 socket，各有自己的 epoll，用 EPOLLEXCLUSIVE 加入監聽 socket：
+有新連線時核心只叫醒一個正在等的執行緒，每次只接一個連線，所以正在算查詢的執行緒不會搶走新連線。
+連線的狀態只放在自己執行緒的表裡（不跨執行緒共用，Lean 就不會複製它）。
+一個請求在處理時會佔住它的執行緒，所以工作執行緒數預設等於核心數。 -/
+
+/-- 一個 epoll 連線的狀態：讀到的請求、要送的回應、已經送了多少。 -/
+structure EConn where
+  buf : ByteArray := .empty
+  out : ByteArray := .empty
+  off : Nat := 0
+  writing : Bool := false
+
+/-- 把回應送出去；送完就關閉連線（回傳 `none`），送不完就等可寫事件。 -/
+private def flushConn (ep fd : UInt32) (c : EConn) : IO (Option EConn) := do
+  let mut off := c.off
+  while off < c.out.size do
+    let n ← Net.send fd c.out off.toUSize
+    if n == 0 then break
+    off := off + n.toNat
+  if off ≥ c.out.size then
+    Net.close fd
+    return none
+  unless c.writing do Net.epollCtl ep 1 fd Net.evOut
+  return some { c with off, writing := true }
+
+/-- 處理一個連線上的事件；連線關閉時回傳 `none`。 -/
+private def epollStep (getEngine : IO Engine) (cfg : ServerConfig) (ep fd : UInt32) (c : EConn) :
+    IO (Option EConn) := do
+  if c.writing then return ← flushConn ep fd c
+  let mut buf := c.buf
+  let mut eof := false
+  let mut hdrEnd : Option Nat := none
+  repeat
+    match ← Net.recv fd 16384 with
+    | none => break
+    | some b =>
+      if b.isEmpty then
+        eof := true
+        break
+      buf := buf ++ b
+      hdrEnd := findHeaderEnd buf
+      if hdrEnd.isSome || buf.size > cfg.maxHeader then break
+  if hdrEnd.isNone && !eof && buf.size ≤ cfg.maxHeader then
+    return some { c with buf }
+  if eof && buf.isEmpty then
+    Net.close fd
+    return none
+  let out ← respondBytes getEngine cfg buf hdrEnd
+  flushConn ep fd { out }
+
+/-- 一個 epoll 工作執行緒：接連線、讀請求、回應，直到處理完 `maxConns` 個連線（`none` 是一直跑）。 -/
+def epollWorker (getEngine : IO Engine) (cfg : ServerConfig) (lfd : UInt32) : IO Unit := do
+  let ep ← Net.epollCreate
+  Net.epollCtl ep 0 lfd (Net.evIn ||| Net.evExclusive)
+  let step (fd : UInt32) (c : EConn) : IO (Option EConn) := do
+    try epollStep getEngine cfg ep fd c
+    catch err =>
+      if cfg.log then IO.eprintln s!"連線錯誤：{err}"
+      Net.close fd
+      pure none
+  let mut conns : Std.HashMap UInt32 EConn := {}
+  let mut done := 0
+  repeat
+    if cfg.maxConns.any (done ≥ ·) then break
+    let evs ← Net.epollWait ep 256 1000
+    for ev in evs do
+      let fd := (ev >>> 32).toUInt32
+      if fd == lfd then
+        if let some c ← Net.accept lfd then
+          Net.epollCtl ep 0 c Net.evIn
+          -- 請求通常已經到了，先試一次
+          match ← step c {} with
+          | some c' => conns := conns.insert c c'
+          | none => done := done + 1
+        continue
+      let some c := conns[fd]? | continue
+      conns := conns.erase fd
+      match ← step fd c with
+      | some c' => conns := conns.insert fd c'
+      | none => done := done + 1
+  for (fd, _) in conns.toList do Net.close fd
+  Net.close ep
+
+/-- 用 epoll 開始聽 `host:port`：`workers` 個工作執行緒（`maxConns` 有設時只用一個）。 -/
+def runServerEpoll (getEngine : IO Engine) (cfg : ServerConfig) (workers : Nat)
+    (onReady : IO Unit := pure ()) : IO Unit := do
+  if (IPv4Addr.ofString cfg.host).isNone then
+    throw <| IO.userError s!"只支援 IPv4 位址：{cfg.host}"
+  let n := if cfg.maxConns.isSome then 1 else max 1 workers
+  let lfd ← Net.listen cfg.host cfg.port.toUInt16 4096
+  onReady
+  let tasks ← (Array.range n).mapM fun _ =>
+    IO.asTask (epollWorker getEngine cfg lfd) (prio := .dedicated)
+  for t in tasks do
+    match ← IO.wait t with
+    | .ok () => pure ()
+    | .error e => throw e
+  Net.close lfd
+
+/-- 網路後端：`epoll` 只在 Linux 上有，其他平台（或 `uv`）用 libuv。 -/
+inductive NetBackend where
+  | uv | epoll
+  deriving BEq, Repr
+
+/-- 開伺服器：`epoll` 在不支援的平台上自動改用 libuv。 -/
+def serve (getEngine : IO Engine) (cfg : ServerConfig) (backend : NetBackend := .epoll)
+    (workers : Nat := Net.numCores) (onReady : IO Unit := pure ()) : IO Unit :=
+  if backend == .epoll && Net.epollSupported then runServerEpoll getEngine cfg workers onReady
+  else runServer getEngine cfg onReady
 
 end LeanSearch

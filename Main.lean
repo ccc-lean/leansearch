@@ -31,7 +31,7 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
                                               有 --state 時可中斷後接著爬
   leansearch refresh <pages.jsonl…> -o <changed.jsonl> [--deleted <刪除清單.txt>] [--delay 毫秒] [--max N] [--quiet]
                                               用條件請求重新檢查爬過的頁面，輸出有變的、列出不見的
-  leansearch serve -i <索引目錄> [--port 8080] [--host 127.0.0.1] [--quiet]
+  leansearch serve -i <索引目錄> [--port 8080] [--host 127.0.0.1] [--net epoll|uv] [--workers N] [--quiet]
                                               HTTP 搜尋 API：/search?q=、/doc?id=、/export?q=、/stats，/ 是搜尋頁
   leansearch export -i <索引目錄> [-o 輸出.jsonl] [--max N] [--boost stars] [查詢…]
                                               匯出網站用的精簡 JSONL（查詢空白就匯出全部）
@@ -47,7 +47,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost", "--port", "--host", "-r", "--queries", "--jobs"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost", "--port", "--host", "--net", "--workers", "-r", "--queries", "--jobs"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -411,8 +411,14 @@ def cmdServe (a : Args) : IO UInt32 := do
     ref.set (e', now)
     unless quiet do IO.eprintln s!"索引有更新，重新開啟：{e'.numDocs} 份文件"
     return e'
-  runServer getEngine { host, port, log := !quiet } do
-    IO.eprintln s!"leansearch {LeanSearch.version}：http://{host}:{port}/ （{eng.numDocs} 份文件）"
+  let backend ← match a.opts["--net"]?.getD "epoll" with
+    | "epoll" => pure NetBackend.epoll
+    | "uv" => pure NetBackend.uv
+    | other => throw <| IO.userError s!"--net 只能是 epoll 或 uv：{other}"
+  let workers := (← IO.ofExcept (a.nat "--workers")).getD Net.numCores
+  let how := if backend == .epoll && Net.epollSupported then s!"epoll，{max 1 workers} 個工作執行緒" else "libuv"
+  serve getEngine { host, port, log := !quiet } backend workers do
+    IO.eprintln s!"leansearch {LeanSearch.version}：http://{host}:{port}/ （{eng.numDocs} 份文件，{how}）"
   return 0
 
 def cmdExport (a : Args) : IO UInt32 := do

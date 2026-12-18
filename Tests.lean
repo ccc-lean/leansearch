@@ -1208,11 +1208,14 @@ def getResp (e : Engine) (target : String) : IO HttpResponse := do
 def jsonOf (r : HttpResponse) : Json := (Json.parse r.body).toOption.getD Json.null
 
 open Std.Internal.UV Std.Net in
-def rawHttp (port : Nat) (req : String) : IO String := do
+/-- 連上去，分段送出 `parts`（每段之間等一下），讀到對方關閉為止。 -/
+def rawHttpParts (port : Nat) (parts : List String) : IO String := do
   let c ← TCP.Socket.new
   let await {α} [Nonempty α] (p : IO.Promise (Except IO.Error α)) : IO α := do IO.ofExcept (← IO.wait p.result!)
   await (← c.connect (.v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := port.toUInt16 }))
-  await (← c.send #[req.toUTF8])
+  for p in parts do
+    await (← c.send #[p.toUTF8])
+    IO.sleep 30
   let mut buf : ByteArray := .empty
   repeat
     match ← await (← c.recv? 65536) with
@@ -1220,6 +1223,8 @@ def rawHttp (port : Nat) (req : String) : IO String := do
     | none => break
   c.close
   return (String.fromUTF8? buf).getD ""
+
+def rawHttp (port : Nat) (req : String) : IO String := rawHttpParts port [req]
 
 def testServer : TestM Unit := do
   checkEq "form decode" (formDecode "a+b%20c%E6%90%9C") "a b c搜"
@@ -1280,18 +1285,29 @@ def testServer : TestM Unit := do
   let r ← getResp e "/?q=lean"
   check "html hits" ((r.body.splitOn "<li>").length > 1)
   checkEq "html home" (← getResp e "/").status 200
-  -- 真的開一個埠
-  let port := 18000 + ((← IO.monoMsNow) % 1000)
-  let ready ← IO.Promise.new
-  let _ ← IO.asTask (runServer (pure e) { port, log := false, maxConns := some 3 } (ready.resolve ())) (prio := .dedicated)
-  let _ ← IO.wait ready.result!
-  let out ← rawHttp port "GET /search?q=tactic HTTP/1.1\r\nHost: x\r\n\r\n"
-  check "socket status" (out.startsWith "HTTP/1.1 200 OK") out
-  check "socket body" ((out.splitOn "\"id\":\"c\"").length == 2) out
-  let out ← rawHttp port "HEAD /health HTTP/1.1\r\n\r\n"
-  check "socket head" (out.startsWith "HTTP/1.1 200" && !out.endsWith "ok\n") out
-  let out ← rawHttp port "nonsense\r\n\r\n"
-  check "socket bad" (out.startsWith "HTTP/1.1 400") out
+  -- 真的開一個埠：libuv 和 epoll 兩種都測
+  for backend in [NetBackend.uv, NetBackend.epoll] do
+    let tag := if backend == .uv then "uv" else "epoll"
+    let port := 18000 + ((← IO.monoMsNow) % 1000) + (if backend == .uv then 0 else 1000)
+    let ready ← IO.Promise.new
+    let srv ← IO.asTask (serve (pure e) { port, log := false, maxConns := some 5 } backend 2 (ready.resolve ())) (prio := .dedicated)
+    let _ ← IO.wait ready.result!
+    let out ← rawHttp port "GET /search?q=tactic HTTP/1.1\r\nHost: x\r\n\r\n"
+    check s!"socket status {tag}" (out.startsWith "HTTP/1.1 200 OK") out
+    check s!"socket body {tag}" ((out.splitOn "\"id\":\"c\"").length == 2) out
+    let out ← rawHttp port "HEAD /health HTTP/1.1\r\n\r\n"
+    check s!"socket head {tag}" (out.startsWith "HTTP/1.1 200" && !out.endsWith "ok\n") out
+    let out ← rawHttp port "nonsense\r\n\r\n"
+    check s!"socket bad {tag}" (out.startsWith "HTTP/1.1 400 Bad Request\r\n") out
+    -- 大的回應要分好幾次送（epoll 要等可寫事件）
+    let out ← rawHttp port "GET /export?max=1000 HTTP/1.1\r\n\r\n"
+    check s!"socket export {tag}" (out.startsWith "HTTP/1.1 200" && (out.splitOn "\n{").length ≥ 5) (out.take 200).toString
+    -- 分兩段送的請求開頭
+    let out ← rawHttpParts port ["GET /hea", "lth HTTP/1.1\r\n\r\n"]
+    check s!"socket split {tag}" (out.startsWith "HTTP/1.1 200" && out.endsWith "ok\n") out
+    match ← IO.wait srv with
+    | .ok () => pure ()
+    | .error err => check s!"server stopped {tag}" false (toString err)
 
 def main : IO UInt32 := do
   let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testRankHelpers; testColumns; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
