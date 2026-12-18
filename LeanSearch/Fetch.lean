@@ -13,7 +13,7 @@ namespace LeanSearch
 open Lean
 
 structure FetchOptions where
-  userAgent : String := "leansearch/0.3 (+https://github.com/ccc-lean/leansearch)"
+  userAgent : String := "leansearch/0.4 (+https://github.com/ccc-lean/leansearch)"
   timeoutSec : Nat := 20
   maxBytes : Nat := 5000000
   maxRedirects : Nat := 5
@@ -76,6 +76,14 @@ def parseHeaders (raw : String) : Array (String × String) := Id.run do
       | _ => pure ()
   return cur
 
+/-- 依副檔名猜內容型別（給 file:// 用）。 -/
+def guessContentType (url : String) : String :=
+  let path := ((url.splitOn "?").head!).toLower
+  if path.endsWith ".html" || path.endsWith ".htm" || path.endsWith "/" then "text/html"
+  else if path.endsWith ".md" || path.endsWith ".markdown" then "text/markdown"
+  else if path.endsWith ".txt" then "text/plain"
+  else "application/octet-stream"
+
 /-- 用 curl 抓一個網址。 -/
 def curlFetch (opts : FetchOptions := {}) (url : String) (extraHeaders : Array String := #[]) :
     IO Response := do
@@ -101,6 +109,10 @@ def curlFetch (opts : FetchOptions := {}) (url : String) (extraHeaders : Array S
   let finalUrl := (lines[2]?.getD url).trimAscii.toString
   let error := if out.exitCode == 0 then none
     else some s!"curl 結束碼 {out.exitCode}：{out.stderr.trimAscii}"
+  -- file:// 沒有 HTTP 狀態碼和內容型別：讀得到就當 200，型別看副檔名
+  let (status, contentType) :=
+    if url.startsWith "file:" && out.exitCode == 0 then (200, guessContentType url)
+    else (status, contentType)
   return {
     url := url
     finalUrl := if finalUrl.isEmpty then url else finalUrl

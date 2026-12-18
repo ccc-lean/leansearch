@@ -47,6 +47,28 @@ leansearch fetch <網址> --links       # 列出頁面上的連結
 leansearch extract page.html --base https://example.org/dir/page.html --json
 ```
 
+爬網站，再把爬到的文件建索引：
+
+```sh
+leansearch crawl config/example-site.json -o pages.jsonl --state crawl-state.json
+leansearch index pages.jsonl -o idx
+```
+
+爬蟲設定檔（JSON）：
+
+| 欄位 | 意思 | 預設 |
+|---|---|---|
+| `seeds` | 起始網址 | 必填 |
+| `allowHosts` | 允許的主機（可用 `*`），空的話只爬起始網址的主機 | `[]` |
+| `include` | 網址要符合其中一個樣式（空的話不限） | `[]` |
+| `exclude` | 符合就不收的網址樣式 | `[]` |
+| `maxPages` / `maxDepth` | 最多抓幾頁、最多跟幾層連結 | 100 / 3 |
+| `delayMs` | 同一主機兩次請求的間隔（robots.txt 的 Crawl-delay 較長時用它） | 1000 |
+| `respectRobots` | 遵守 robots.txt | `true` |
+| `followNofollow` | 跟 `rel=nofollow` 的連結 | `false` |
+
+有 `--state` 時，爬到一半中斷可以再跑同一個指令接著爬，輸出會附加到同一個檔案（建索引時同網址以後面的為準）。
+
 也可以不建索引，直接搜 JSONL（小資料用）：
 
 ```sh
@@ -70,5 +92,9 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/Url.lean` | URL 解析、正規化、相對網址 |
 | `LeanSearch/Html.lean` | HTML 轉文字，抓標題、描述、連結、robots 標記 |
 | `LeanSearch/Fetch.lean` | 用 curl 抓網頁，回應轉成文件 |
+| `LeanSearch/Glob.lean` | 網址樣式的 `*`、`?` 比對 |
+| `LeanSearch/Robots.lean` | robots.txt 解析與判斷 |
+| `LeanSearch/Crawler.lean` | 爬蟲：佇列、條件、禮貌延遲、存檔續爬 |
+| `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |

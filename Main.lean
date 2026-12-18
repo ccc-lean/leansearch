@@ -14,6 +14,9 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
   leansearch fetch <網址> [--links] [--json]   抓一個網頁，顯示標題、內文和連結
   leansearch extract <檔案.html> [--base 網址] [--links] [--json]
                                               解析本機 HTML 檔
+  leansearch crawl <crawl.json> -o <pages.jsonl> [--state <state.json>] [--max-pages N] [--quiet]
+                                              依爬蟲條件爬網頁，文件附加到輸出檔；
+                                              有 --state 時可中斷後接著爬
   leansearch tokenize <文字…>                 顯示分詞結果
   leansearch version
 "
@@ -24,7 +27,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -173,6 +176,34 @@ def cmdExtract (a : Args) : IO UInt32 := do
   | some p => printPage p a; return 0
   | none => return 1
 
+def cmdCrawl (a : Args) : IO UInt32 := do
+  let some (cfgPath : String) := a.pos[0]? | IO.eprintln "請給爬蟲設定檔"; return 2
+  let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定輸出的 JSONL 檔"; return 2
+  let mut cfg ← IO.ofExcept (Json.parse (← IO.FS.readFile cfgPath) >>= CrawlConfig.fromJson?)
+  if let some n ← IO.ofExcept (a.nat "--max-pages") then cfg := { cfg with maxPages := n }
+  let quiet := a.has "--quiet"
+  let statePath := a.opts["--state"]?
+  let mut st := CrawlState.init cfg
+  if let some sp := statePath then
+    if ← System.FilePath.pathExists (System.FilePath.mk sp) then
+      st ← IO.ofExcept (Json.parse (← IO.FS.readFile sp) >>= CrawlState.fromJson?)
+      IO.eprintln s!"接續爬取：已抓 {st.fetched} 頁，佇列還有 {st.queue.size} 個網址"
+  let h ← IO.FS.Handle.mk out .append
+  let saveState (s : CrawlState) : IO Unit := do
+    if let some sp := statePath then
+      IO.FS.writeFile sp (s.toJson.compress ++ "\n")
+  let env : CrawlEnv := {
+    fetch := curlFetcher { userAgent := s!"{cfg.userAgent}/{LeanSearch.version} (+https://github.com/ccc-lean/leansearch)", timeoutSec := cfg.timeoutSec, maxBytes := cfg.maxBytes }
+    emit := fun d => do
+      h.putStrLn d.toJson.compress
+      h.flush
+      unless quiet do IO.eprintln s!"收錄 {d.url}"
+    log := fun m => unless quiet do IO.eprintln m
+    checkpoint := saveState }
+  let fin ← crawl cfg env st
+  IO.eprintln s!"完成：抓了 {fin.fetched} 頁，收錄 {fin.emitted} 份文件，佇列剩 {fin.queue.size - fin.head} 個網址"
+  return 0
+
 def run (cmd : String) (rest : List String) : IO UInt32 := do
   let a ← IO.ofExcept (parseArgs rest)
   match cmd with
@@ -181,6 +212,7 @@ def run (cmd : String) (rest : List String) : IO UInt32 := do
   | "stats" => cmdStats a
   | "fetch" => cmdFetch a
   | "extract" => cmdExtract a
+  | "crawl" => cmdCrawl a
   | _ => IO.eprint usage; return 2
 
 def main (args : List String) : IO UInt32 := do

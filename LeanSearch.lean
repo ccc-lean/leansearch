@@ -7,7 +7,10 @@ import LeanSearch.Store
 import LeanSearch.Url
 import LeanSearch.Html
 import LeanSearch.Fetch
+import LeanSearch.Glob
+import LeanSearch.Robots
+import LeanSearch.Crawler
 
 namespace LeanSearch
-def version : String := "0.3.0"
+def version : String := "0.4.0"
 end LeanSearch

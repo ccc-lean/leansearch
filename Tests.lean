@@ -1,6 +1,6 @@
 import LeanSearch
 
-open LeanSearch
+open LeanSearch Lean
 
 /-! 簡單的測試框架：每個檢查失敗就印出訊息，最後回傳失敗數。 -/
 
@@ -248,7 +248,146 @@ def testFetch : TestM Unit := do
   checkEq "map 404" r404.status 404
   check "binary skipped" (responseToPage { url := "x", status := 200, contentType := "image/png" }).isNone
 
+def testGlob : TestM Unit := do
+  check "glob exact" (globMatch "abc" "abc")
+  check "glob star" (globMatch "https://github.com/*" "https://github.com/a/b")
+  check "glob star empty" (globMatch "a*b" "ab")
+  check "glob q" (globMatch "a?c" "abc" && !globMatch "a?c" "ac")
+  check "glob suffix" (globMatch "*.pdf" "http://x/y.pdf" && !globMatch "*.pdf" "http://x/y.pdf?z")
+  check "glob no" (!globMatch "abc" "abcd" && !globMatch "*/private/*" "http://x/public/y")
+  check "glob multi" (globMatch "*a*b*c*" "xxaxxbxxcxx" && !globMatch "*a*b*c*" "xxcxxbxxa")
+  check "glob any" (globAny #["x", "*.org"] "a.org" && !globAny #[] "a")
+
+def robotsTxt : String := "# comment
+User-agent: *
+Disallow: /private/
+Disallow: /tmp
+Allow: /private/public-ok
+Crawl-delay: 2
+
+User-agent: LeanSearch
+User-agent: other
+Disallow: /only-for-us
+Disallow: /*.json$
+Allow: /
+
+User-agent: badbot
+Disallow: /
+"
+
+def testRobots : TestM Unit := do
+  let star := Robots.parse robotsTxt "somebot"
+  check "robots star disallow" (!star.allowed "/private/x")
+  check "robots star allow longer" (star.allowed "/private/public-ok/y")
+  check "robots star prefix" (!star.allowed "/tmpfile")
+  check "robots star other" (star.allowed "/docs")
+  checkEq "robots delay" star.crawlDelaySec (some 2)
+  let us := Robots.parse robotsTxt "leansearch/0.4"
+  check "robots specific group" (us.allowed "/private/x" && !us.allowed "/only-for-us/1")
+  check "robots dollar" (!us.allowed "/a/b.json" && us.allowed "/a/b.json?x=1")
+  checkEq "robots specific no delay" us.crawlDelaySec none
+  let bad := Robots.parse robotsTxt "badbot"
+  check "robots all" (!bad.allowed "/" && !bad.allowed "/x")
+  check "robots empty" ((Robots.parse "" "x").allowed "/anything")
+  check "robots empty disallow" ((Robots.parse "User-agent: *\nDisallow:\n" "x").allowed "/a")
+  check "robots denyAll" (!Robots.denyAll.allowed "/")
+  check "robots wildcard mid" (!(Robots.parse "User-agent: *\nDisallow: /*/edit\n" "x").allowed "/page/edit")
+
+def page (title : String) (links : List String) (extra : String := "") : String :=
+  "<html><head><title>" ++ title ++ "</title>" ++ extra ++ "</head><body><p>" ++ title ++ " body</p>" ++
+  String.join (links.map fun l => "<a href=\"" ++ l ++ "\">x</a> ") ++ "</body></html>"
+
+def fakeSite : List (String × String × String) := [
+  ("https://s.org/robots.txt", "text/plain", "User-agent: *\nDisallow: /blocked\n"),
+  ("https://s.org/", "text/html", page "Home" ["/a", "/b", "/blocked/x", "https://other.org/", "/a#frag", "mailto:x@y.z", "/skip.pdf"]),
+  ("https://s.org/a", "text/html", page "A" ["/c", "/"]),
+  ("https://s.org/b", "text/html", page "B" ["/hidden"] "<meta name=robots content=nofollow>"),
+  ("https://s.org/c", "text/html", page "C" ["/d"]),
+  ("https://s.org/d", "text/html", page "D" []),
+  ("https://s.org/hidden", "text/html", page "Hidden" []),
+  ("https://s.org/blocked/x", "text/html", page "Blocked" []),
+  ("https://other.org/", "text/html", page "Other" [])]
+
+/-- 用假網站和假時鐘跑爬蟲，回傳收錄的文件標題、抓過的網址、總共等待的毫秒數、最後狀態。 -/
+def runFakeCrawl (cfg : CrawlConfig) (st : Option CrawlState := none) :
+    IO (Array String × Array String × Nat × CrawlState) := do
+  let docs ← IO.mkRef (#[] : Array String)
+  let fetched ← IO.mkRef (#[] : Array String)
+  let clock ← IO.mkRef 0
+  let slept ← IO.mkRef 0
+  let base := mapFetcher fakeSite
+  let env : CrawlEnv := {
+    fetch := fun u hs => do fetched.modify (·.push u); clock.modify (· + 10); base u hs
+    emit := fun d => docs.modify (·.push d.title)
+    sleepMs := fun ms => do slept.modify (· + ms); clock.modify (· + ms)
+    nowMs := clock.get }
+  let fin ← crawl cfg env (st.getD (CrawlState.init cfg))
+  return (← docs.get, ← fetched.get, ← slept.get, fin)
+
+def testCrawler : TestM Unit := do
+  let cfg : CrawlConfig := { seeds := #["https://s.org/"], excludeUrls := #["*.pdf"], delayMs := 0, maxDepth := 5 }
+  let (docs, fetched, _, st) ← runFakeCrawl cfg
+  checkEq "crawl docs" docs #["Home", "A", "B", "C", "D"]
+  check "crawl robots fetched once" ((fetched.filter (·.endsWith "robots.txt")).size == 1)
+  check "crawl robots respected" (!fetched.contains "https://s.org/blocked/x")
+  check "crawl host limited" (!fetched.contains "https://other.org/")
+  check "crawl exclude" (!fetched.any (·.endsWith ".pdf"))
+  check "crawl nofollow" (!fetched.contains "https://s.org/hidden")
+  checkEq "crawl fetched count" st.fetched 5
+  checkEq "crawl emitted" st.emitted 5
+  -- 深度上限
+  let (docs, _, _, _) ← runFakeCrawl { cfg with maxDepth := 1 }
+  checkEq "crawl depth" docs #["Home", "A", "B"]
+  -- 頁數上限
+  let (docs, _, _, st2) ← runFakeCrawl { cfg with maxPages := 2 }
+  checkEq "crawl maxPages" docs #["Home", "A"]
+  -- 接續：從存檔狀態繼續，不重抓
+  let saved ← IO.ofExcept (CrawlState.fromJson? st2.toJson)
+  let (docs, fetched, _, _) ← runFakeCrawl cfg (some saved)
+  checkEq "crawl resume docs" docs #["B", "C", "D"]
+  check "crawl resume no refetch" (!fetched.contains "https://s.org/")
+  -- 允許其他主機
+  let (docs, _, _, _) ← runFakeCrawl { cfg with allowHosts := #["*.org", "s.org"], maxDepth := 1 }
+  check "crawl allowHosts" (docs.contains "Other")
+  -- 不遵守 robots.txt 時會抓被擋的頁面
+  let (docs, _, _, _) ← runFakeCrawl { cfg with respectRobots := false }
+  check "crawl ignore robots" (docs.contains "Blocked")
+  -- 禮貌延遲：同主機 robots + 5 頁 = 6 次請求，從上一個請求結束起算要隔 100ms，共等 5 次
+  let (_, _, slept, _) ← runFakeCrawl { cfg with delayMs := 100 }
+  checkEq "crawl politeness" slept (5 * 100)
+  -- include
+  let (docs, _, _, _) ← runFakeCrawl { cfg with includeUrls := #["https://s.org/", "https://s.org/a"] }
+  checkEq "crawl include" docs #["Home", "A"]
+
+def testCrawlConfig : TestM Unit := do
+  let j := Json.parse "{\"seeds\":[\"https://x.org/\"],\"include\":[\"https://x.org/*\"],\"maxPages\":7}" |>.toOption.get!
+  match CrawlConfig.fromJson? j with
+  | .ok c =>
+    checkEq "config seeds" c.seeds #["https://x.org/"]
+    checkEq "config include" c.includeUrls #["https://x.org/*"]
+    checkEq "config maxPages" c.maxPages 7
+    checkEq "config default delay" c.delayMs 1000
+    checkEq "config hosts" c.hostPatterns #["x.org"]
+  | .error e => check "config parse" false e
+  let bad (s : String) := (Json.parse s >>= CrawlConfig.fromJson?).toBool == false
+  check "config no seeds" (bad "{}")
+  check "config bad seed" (bad "{\"seeds\":[\"notaurl\"]}")
+  check "config bad type" (bad "{\"seeds\":[\"https://x.org/\"],\"maxPages\":\"many\"}")
+
+/-- 用 curl 爬本機的假網站（file://），確認整條路徑可以跑。 -/
+def testFixtureCrawl : TestM Unit := do
+  let cwd ← IO.currentDir
+  let seed := s!"file://{cwd}/tests/fixtures/site/index.html"
+  let cfg : CrawlConfig := { seeds := #[seed], excludeUrls := #["*/private/*"], maxDepth := 2, delayMs := 0 }
+  let docs ← IO.mkRef (#[] : Array Doc)
+  let st ← crawl cfg { fetch := curlFetcher, emit := fun d => docs.modify (·.push d) } (CrawlState.init cfg)
+  let titles := (← docs.get).map (·.title)
+  checkEq "fixture titles" titles #["Fixture home", "Page A: Lean tactics", "Page B: 搜尋引擎", "Plain text notes", "Page C: depth two"]
+  checkEq "fixture fetched" st.fetched 6
+  let ix := Index.build (← docs.get)
+  checkEq "fixture search" ((ix.search "tactics").map fun h => ix.docs[h.doc]!.title) #["Page A: Lean tactics"]
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

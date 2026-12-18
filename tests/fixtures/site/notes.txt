@@ -1,0 +1,2 @@
+Plain text notes
+Lean is a theorem prover.
