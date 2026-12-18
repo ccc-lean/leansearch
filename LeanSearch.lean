@@ -4,6 +4,7 @@ import LeanSearch.Doc
 import LeanSearch.Index
 import LeanSearch.Snippet
 import LeanSearch.Binary
+import LeanSearch.ReadAt
 import LeanSearch.Store
 import LeanSearch.Url
 import LeanSearch.Html
@@ -22,5 +23,5 @@ import LeanSearch.Watch
 import LeanSearch.Server
 
 namespace LeanSearch
-def version : String := "2.1.0"
+def version : String := "2.2.0"
 end LeanSearch

@@ -348,6 +348,20 @@ def testBinary : TestM Unit := do
   checkEq "shard list" ((listShard shard).toOption.map (·.map (·.1))) (some #["alpha", "beta", "gamma"])
   check "shard bad" (lookupShard (ByteArray.mk #[1, 2, 3]) "x" |>.toBool |> not)
 
+def testReadAt : TestM Unit := do
+  unless ReadAt.supported do return
+  let base ← IO.FS.createTempDir
+  let f := base / "a.bin"
+  IO.FS.writeFile f "hello\nworld\n"
+  checkEq "readAt middle" (String.fromUTF8! (← ReadAt.read f 6 (some 5))) "world"
+  checkEq "readAt to end" (String.fromUTF8! (← ReadAt.read f 6 none)) "world\n"
+  checkEq "readAt short" (String.fromUTF8! (← ReadAt.read f 10 (some 100))) "d\n"
+  checkEq "readAt past end" (← ReadAt.read f 100 none).size 0
+  checkEq "readAt empty" (← ReadAt.read f 0 (some 0)).size 0
+  let missing ← (ReadAt.read (base / "nope") 0 none *> pure false).catchExceptions fun _ => pure true
+  check "readAt missing file throws" missing
+  IO.FS.removeDirAll base
+
 def testStore : TestM Unit := do
   let base ← IO.FS.createTempDir
   let dir := base / "ix"
@@ -1363,6 +1377,6 @@ def testWatch : TestM Unit := do
   IO.FS.removeDirAll base
 
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testRankHelpers; testColumns; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer; testWatch).run {}
+  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testRankHelpers; testColumns; testIndex; testSnippet; testFmt; testBinary; testReadAt; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer; testWatch).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

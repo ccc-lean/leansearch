@@ -3,6 +3,7 @@ import LeanSearch.Index
 import LeanSearch.Binary
 import LeanSearch.Par
 import LeanSearch.Columns
+import LeanSearch.ReadAt
 
 /-!
 # 磁碟索引
@@ -614,7 +615,17 @@ private def lineRange (data : ByteArray) (starts : Array Nat) (k : Nat) : Nat ×
     (if data.size > 0 && data[data.size - 1]! == 10 then data.size - 1 else data.size)
   (a, b)
 
+/-- 用位置檔只讀文件塊第 `k` 行（不含換行）。`starts` 是這一塊每行的開始位置。 -/
+private def readLineAt (path : FilePath) (starts : Array Nat) (k : Nat) : IO ByteArray := do
+  let a := starts[k]?.getD 0
+  match starts[k + 1]? with
+  | some b => ReadAt.read path a (some (b - a - 1))
+  | none =>
+    let d ← ReadAt.read path a none
+    return if d.size > 0 && d[d.size - 1]! == 10 then d.extract 0 (d.size - 1) else d
+
 /-- 讀多份文件，同一塊只讀一次；有位置檔時只解析需要的那幾行。
+Unix 上有位置檔時只讀需要的那一行（`pread`），不把整個塊讀進來。
 `body := false` 時不讀內文（內文分開存的索引才省得到）。 -/
 def getDocs (ix : DiskIndex) (ids : Array Nat) (body : Bool := true) : IO (Array Doc) := do
   let mut cache : Std.HashMap Nat (ByteArray × Array Nat) := {}
@@ -624,6 +635,15 @@ def getDocs (ix : DiskIndex) (ids : Array Nat) (body : Bool := true) : IO (Array
     if i ≥ ix.numDocs then throw <| IO.userError s!"文件編號 {i} 超出範圍"
     let c := i / ix.info.chunk
     let k := i % ix.info.chunk
+    if ReadAt.supported && !ix.offsets.isEmpty && (!body || ix.bodyOffsets.isSome) then
+      let line ← readLineAt (chunkPath ix.dir c) (ix.offsets.extract (c * ix.info.chunk) ((c + 1) * ix.info.chunk)) k
+      let mut d ← IO.ofExcept (Doc.parseBytes line 0 line.size |>.mapError (s!"文件塊 {c}：" ++ ·))
+      if body then
+        if let some boffs := ix.bodyOffsets then
+          let bline ← readLineAt (bodyChunkPath ix.dir c) (boffs.extract (c * ix.info.chunk) ((c + 1) * ix.info.chunk)) k
+          d := { d with body := ← IO.ofExcept (FastJson.parseStrBytes bline 0 bline.size |>.mapError (s!"內文塊 {c}：" ++ ·)) }
+      out := out.push d
+      continue
     let (data, starts) ← match cache[c]? with
       | some v => pure v
       | none => do

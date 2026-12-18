@@ -1,5 +1,6 @@
-// leansearch 的 Linux 系統呼叫：監聽、epoll（EPOLLEXCLUSIVE）、非阻塞 accept/recv/send，以及 inotify。
-// 不是 Linux 時 ls_epoll_supported、ls_inotify_supported 回傳 false，其他函式丟錯誤，Lean 那邊改走 v1.x 的做法。
+// leansearch 的系統呼叫：讀檔的一段（pread）、監聽、epoll（EPOLLEXCLUSIVE）、非阻塞 accept/recv/send，以及 inotify。
+// 不是 Linux 時 ls_epoll_supported、ls_inotify_supported 回傳 false，其他函式丟錯誤，Lean 那邊改走 v1.x 的做法；
+// pread 在所有 Unix 上都有，不是 Unix 時 ls_pread_supported 回傳 false，改成整個檔讀進來。
 #define _GNU_SOURCE
 #include <lean/lean.h>
 #include <errno.h>
@@ -19,6 +20,49 @@ LEAN_EXPORT uint32_t ls_ncpu(lean_obj_arg u) {
 }
 #else
 LEAN_EXPORT uint32_t ls_ncpu(lean_obj_arg u) { (void)u; return 1; }
+#endif
+
+// ---- 讀檔的一段（pread），Linux 上順便給讀檔建議 ----
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+
+LEAN_EXPORT uint8_t ls_pread_supported(lean_obj_arg u) { (void)u; return 1; }
+
+// 讀 path 從 off 開始的 len 個位元組（len = 0 是讀到檔尾）。random 時告訴核心這是隨機讀（不要預讀）。
+LEAN_EXPORT lean_obj_res ls_pread(b_lean_obj_arg path, uint64_t off, size_t len, uint8_t random, lean_obj_arg w) {
+  int fd = open(lean_string_cstr(path), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return io_err(errno);
+#ifdef __linux__
+  if (random) posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#else
+  (void)random;
+#endif
+  if (len == 0) {
+    struct stat st;
+    if (fstat(fd, &st) < 0) { int e = errno; close(fd); return io_err(e); }
+    len = (uint64_t)st.st_size > off ? (size_t)((uint64_t)st.st_size - off) : 0;
+  }
+  lean_object *buf = lean_alloc_sarray(1, 0, len);
+  size_t got = 0;
+  while (got < len) {
+    ssize_t n = pread(fd, lean_sarray_cptr(buf) + got, len - got, (off_t)(off + got));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      int e = errno; close(fd); lean_dec_ref(buf); return io_err(e);
+    }
+    if (n == 0) break;
+    got += (size_t)n;
+  }
+  close(fd);
+  lean_to_sarray(buf)->m_size = got;
+  return lean_io_result_mk_ok(buf);
+}
+#else
+LEAN_EXPORT uint8_t ls_pread_supported(lean_obj_arg u) { (void)u; return 0; }
+LEAN_EXPORT lean_obj_res ls_pread(b_lean_obj_arg path, uint64_t off, size_t len, uint8_t random, lean_obj_arg w) {
+  return io_err(ENOSYS);
+}
 #endif
 
 #ifdef __linux__

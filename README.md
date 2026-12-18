@@ -216,18 +216,18 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 leansearch bench -i idx -r 3
 ```
 
-實測（2026-12-18，v1.6，雲端 Linux 容器，4 核心；查詢是單執行緒）。真實資料是 1,260 個至少 10 顆星的 Lean repo，
+實測（2026-12-18，建索引是 v1.6、查詢是 v2.2，雲端 Linux 容器，4 核心；查詢是單執行緒）。真實資料是 1,260 個至少 10 顆星的 Lean repo，
 大量資料是把它複製 30 份、改掉 id 的 37,800 份文件（約等於 GitHub 上所有主要語言是 Lean 的 repo 數）：
 
 | 資料 | `--body` | 索引大小 | 建索引 | 建索引記憶體 | 查詢平均 | 中位數 | p95 |
 |---|---|---|---|---|---|---|---|
-| 1,260 repo | `full` | 15 MB | 0.64 秒 | 230 MB | 12 ms | 11 ms | 47 ms |
-| 37,800 份 | `full` | 399 MB | 12.2 秒 | 460 MB | 16 ms | 15 ms | 30 ms |
-| 37,800 份 | `summary` | 76 MB | 10.5 秒 | 420 MB | 9 ms | 9 ms | 15 ms |
-| 37,800 份 | `none` | 65 MB | 10.7 秒 | 430 MB | 8.5 ms | 8.7 ms | 15 ms |
+| 1,260 repo | `full` | 15 MB | 0.64 秒 | 230 MB | 11 ms | 11 ms | 44 ms |
+| 37,800 份 | `full` | 399 MB | 12.2 秒 | 460 MB | 11.5 ms | 12 ms | 21 ms |
+| 37,800 份 | `summary` | 76 MB | 10.5 秒 | 420 MB | 7.2 ms | 6.7 ms | 15 ms |
+| 37,800 份 | `none` | 65 MB | 10.7 秒 | 430 MB | 8.4 ms | 7.4 ms | 16 ms |
 
 - 建索引預設用全部核心，`--jobs N` 可以指定執行緒數；`--jobs 1` 時 37,800 份 `summary` 約 25 秒、310 MB。
-- 查詢時的記憶體約 80–120 MB，不隨資料量成比例增加（索引留在磁碟上，只讀用到的分片和文件塊）。
+- 查詢時的記憶體約 80–120 MB，不隨資料量成比例增加（索引留在磁碟上，只讀用到的分片，文件只讀用到的那一行）。
 - 只有條件沒有詞的查詢（例如 `lean:4 'stars:>=100'`）要看過每一份文件的 meta，
   v1.5 起改讀 `cols/` 欄位檔，37,800 份約 16 ms（以前要解析每份文件，約 0.25 秒）。
 - 建索引時一塊一塊讀 JSONL，不把整批文件留在記憶體；postings 直接存成編碼好的位元組。
@@ -262,7 +262,8 @@ leansearch bench -i idx -r 3
 | `LeanSearch/Server.lean` | HTTP 伺服器（Linux 用 epoll 工作執行緒，其他平台用 libuv）、`/search` `/doc` `/export` `/stats`、匯出格式 |
 | `LeanSearch/Net.lean` | `c/sys.c` 的 Lean 介面：監聽、epoll、非阻塞讀寫、核心數 |
 | `LeanSearch/Watch.lean` | 用 inotify 監看索引目錄，有變動就呼叫重新開索引 |
-| `c/sys.c` | Linux 系統呼叫（epoll、accept4、recv、send、inotify）；其他平台只有空殼 |
+| `LeanSearch/ReadAt.lean` | 用 `pread` 只讀檔案的一段（取文件時只讀那一行） |
+| `c/sys.c` | 系統呼叫：`pread`（所有 Unix）、epoll、accept4、recv、send、inotify（Linux）；其他平台只有空殼 |
 | `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |
