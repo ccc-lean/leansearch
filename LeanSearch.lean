@@ -18,5 +18,5 @@ import LeanSearch.Query
 import LeanSearch.Server
 
 namespace LeanSearch
-def version : String := "1.1.0"
+def version : String := "1.2.0"
 end LeanSearch

@@ -60,6 +60,44 @@ def testDoc : TestM Unit := do
   checkEq "tags" docs[0]!.tags #["x"]
   checkEq "meta" (docs[0]!.extra.getObjValAs? Nat "stars" |>.toOption) (some 3)
 
+/-- 快速 JSON 解析器：結果（或失敗）要和 `Json.parse` 一樣。 -/
+def testFastJson : TestM Unit := do
+  let cases := [
+    "{\"id\":\"a\",\"meta\":{\"x\":1.50,\"y\":-0,\"z\":1e3,\"w\":[true,false,null],\"v\":-12.034}}",
+    "{\"t\":\"\\u4e2d\\u6587 \\ud83d\\ude00 \\ud800 x \\udc00\",\"b\":\"tab\\tnl\\nq\\\"bs\\\\sl\\/ \\b\\f\\r\"}",
+    "{\"a\":1,\"a\":2}", "{\"id\":\"d\"} trailing", "{\"n\":01}", "{\"n\":1.}", "{\"n\":-}", "{\"n\":1.5e-2}",
+    "{\"g\":\"ctrl\traw\"}", " { \"id\" : \"h\" , \"tags\" : [ \"x\" , \"y\" ] } \n",
+    "{\"deep\":[[[[[[{\"a\":[]}]]]]]],\"e\":{}}", "{\"big\":123456789012345678901234567890,\"neg\":-0.000}",
+    "{\"t\":\"\\u0000\\u001f\\u007f\\u00e9\"}", "[1,2]", "\"str\"", "{\"x\":\"\\uZZZZ\"}", "{\"x\":\"bad \\q\"}",
+    "{\"t\":tru}", "{\"t\":true", "{", "", "  ", "nul", "{\"a\":[1,]}", "{\"a\":{,}}", "[1 2]", "{\"x\":\"\\u12\"}"]
+  for c in cases do
+    let want := (Json.parse c).map (·.compress) |>.toOption
+    let got := (FastJson.parse c).map (·.compress) |>.toOption
+    checkEq s!"fastjson {c.take 40}" got want
+    checkEq s!"fastjson err {c.take 40}" (FastJson.parse c).toOption.isNone (Json.parse c).toOption.isNone
+  -- 很深的巢狀交給慢速解析器
+  let deep := String.join (List.replicate 600 "[") ++ String.join (List.replicate 600 "]")
+  checkEq "fastjson deep" ((FastJson.parse deep).map (·.compress) |>.toOption) ((Json.parse deep).map (·.compress) |>.toOption)
+  -- 輸出和 compress 一樣
+  let ttl := "標題\n\r\t\x01"
+  let bdy := "b\\ody é"
+  let d : Doc := { id := "i\"d", url := "u", title := ttl, body := bdy, tags := #["a", "\"b\""], extra := Json.mkObj [("k", (1 : Nat)), ("s", "v")] }
+  checkEq "toLine" d.toLine d.toJson.compress
+  checkEq "toLine empty" ({ id := "x" } : Doc).toLine ({ id := "x" } : Doc).toJson.compress
+  checkEq "pushStr" (String.fromUTF8! (FastJson.pushStr .empty "a\"b\\c\x00")) ((Json.str "a\"b\\c\x00").compress)
+  checkEq "parseStr" (FastJson.parseStrBytes "  \"a\\nb\" ".toUTF8 0 9 |>.toOption) (some "a\nb")
+  checkEq "parseStr bad" (FastJson.parseStrBytes "\"a".toUTF8 0 2 |>.toOption) none
+  -- 壞掉的 UTF-8 只影響那一行
+  let bad := ("{\"id\":\"ok\"}\n".toUTF8.push 0x7b |>.push 0xff |>.push 0x7d) ++ "\n{\"id\":\"ok2\"}\n".toUTF8
+  let (ds, es) := parseJsonlBytes bad
+  checkEq "bad utf8 docs" (ds.map (·.id)) #["ok", "ok2"]
+  checkEq "bad utf8 errs" es.size 1
+  check "bad utf8 lineno" (es[0]!.startsWith "第 2 行")
+  -- 行尾 \r\n、前後空白
+  let (ds, _) := parseJsonl "{\"id\":\"a\"}\r\n  {\"id\":\"b\"}  \n#x\n"
+  checkEq "crlf" (ds.map (·.id)) #["a", "b"]
+  checkEq "ids roundtrip" (parseIds (idsText #["a", "b\nc", "中"]) |>.toOption) (some #["a", "b\nc", "中"])
+
 def sampleDocs : Array Doc := #[
   { id := "a", title := "Lean theorem prover", body := "Lean is a functional programming language and theorem prover." },
   { id := "b", title := "Cooking", body := "Tomato and egg. Eggs are tasty." },
@@ -1040,6 +1078,6 @@ def testServer : TestM Unit := do
   check "socket bad" (out.startsWith "HTTP/1.1 400") out
 
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
+  let ((), s) ← (do testTokenize; testDoc; testFastJson; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

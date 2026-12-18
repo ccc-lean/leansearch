@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import LeanSearch.FastJson
 
 /-!
 # 文件
@@ -46,21 +47,59 @@ def Doc.toJson (d : Doc) : Json :=
   Json.mkObj [("id", d.id), ("url", d.url), ("title", d.title), ("body", d.body),
     ("tags", Json.arr (d.tags.map Json.str)), ("meta", d.extra)]
 
-/-- 讀 JSONL 內容。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。 -/
-def parseJsonl (content : String) : Array Doc × Array String := Id.run do
+/-- 一行 JSON（和 `d.toJson.compress` 完全相同，但直接寫位元組）。 -/
+def Doc.toLine (d : Doc) : String := Id.run do
+  let lit (out : ByteArray) (s : String) := out ++ s.toUTF8
+  let mut out := ByteArray.emptyWithCapacity (d.body.utf8ByteSize + d.title.utf8ByteSize + 128)
+  out := lit out "{\"body\":"
+  out := FastJson.pushStr out d.body
+  out := lit out ",\"id\":"
+  out := FastJson.pushStr out d.id
+  out := lit out ",\"meta\":"
+  out := lit out d.extra.compress
+  out := lit out ",\"tags\":["
+  for h : i in [0:d.tags.size] do
+    if i > 0 then out := out.push 44
+    out := FastJson.pushStr out d.tags[i]
+  out := lit out "],\"title\":"
+  out := FastJson.pushStr out d.title
+  out := lit out ",\"url\":"
+  out := FastJson.pushStr out d.url
+  out := out.push 125
+  return String.fromUTF8! out
+
+/-- 一行文件（`b[start:stop]`）。 -/
+def Doc.parseBytes (b : ByteArray) (start stop : Nat) : Except String Doc :=
+  FastJson.parseBytes b start stop >>= Doc.fromJson?
+
+@[inline] private def isAsciiWs (c : UInt8) : Bool := c == 32 || (9 ≤ c && c ≤ 13)
+
+/-- 讀 JSONL 內容（位元組）。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。 -/
+def parseJsonlBytes (b : ByteArray) : Array Doc × Array String := Id.run do
   let mut docs := #[]
   let mut errs := #[]
   let mut lineNo := 0
-  for line in content.splitOn "\n" do
+  let mut a := 0
+  while a ≤ b.size do
     lineNo := lineNo + 1
-    let line := line.trimAscii.toString
-    if line.isEmpty || line.startsWith "#" then continue
-    match Json.parse line >>= Doc.fromJson? with
-    | .ok d => docs := docs.push d
-    | .error e => errs := errs.push s!"第 {lineNo} 行：{e}"
+    let e := FastJson.findByte b b.size a 10
+    -- 去掉前後空白
+    let mut s := a
+    while s < e && isAsciiWs b[s]! do s := s + 1
+    let mut t := e
+    while t > s && isAsciiWs b[t - 1]! do t := t - 1
+    if s < t && b[s]! != 35 then
+      match Doc.parseBytes b s t with
+      | .ok d => docs := docs.push d
+      | .error err => errs := errs.push s!"第 {lineNo} 行：{err}"
+    a := e + 1
   return (docs, errs)
 
+/-- 讀 JSONL 內容。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。 -/
+def parseJsonl (content : String) : Array Doc × Array String :=
+  parseJsonlBytes content.toUTF8
+
 def readJsonl (path : System.FilePath) : IO (Array Doc × Array String) := do
-  return parseJsonl (← IO.FS.readFile path)
+  return parseJsonlBytes (← IO.FS.readBinFile path)
 
 end LeanSearch

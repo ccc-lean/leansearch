@@ -186,10 +186,10 @@ def DocWriter.new (dir : FilePath) (chunk : Nat) (body : BodyMode) : IO DocWrite
 /-- `d` 已經依 BodyMode 處理過。 -/
 def DocWriter.add (w : DocWriter) (d : Doc) : IO DocWriter := do
   match w.bodies with
-  | none => return { w with docs := ← w.docs.add d.toJson.compress }
+  | none => return { w with docs := ← w.docs.add d.toLine }
   | some b =>
-    let docs ← w.docs.add { d with body := "" }.toJson.compress
-    let b ← b.add (Json.str d.body).compress
+    let docs ← w.docs.add { d with body := "" }.toLine
+    let b ← b.add (String.fromUTF8! (FastJson.pushStr .empty d.body))
     return { docs, bodies := some b }
 
 def DocWriter.finish (w : DocWriter) : IO Unit := do
@@ -295,14 +295,18 @@ def decodeDocLens (data : ByteArray) : Except String (Array FieldCounts) := do
 
 /-- `ids.txt`：每行一個文件 id（JSON 字串，避免 id 裡有換行）。 -/
 def idsText (ids : Array String) : String :=
-  String.join (ids.toList.map fun i => (Json.str i).compress ++ "\n")
+  String.fromUTF8! <| ids.foldl (init := .empty) fun out i => (FastJson.pushStr out i).push 10
 
-def parseIds (s : String) : Except String (Array String) := do
+def parseIdsBytes (b : ByteArray) : Except String (Array String) := do
   let mut out := #[]
-  for line in s.splitOn "\n" do
-    if line.isEmpty then continue
-    out := out.push (← Json.parse line >>= fromJson?)
+  let mut a := 0
+  while a < b.size do
+    let e := FastJson.findByte b b.size a 10
+    if e > a then out := out.push (← FastJson.parseStrBytes b a e)
+    a := e + 1
   return out
+
+def parseIds (s : String) : Except String (Array String) := parseIdsBytes s.toUTF8
 
 /-- 把分片裡所有的詞和 postings 解出來（給合併用）。 -/
 def decodeShard (data : ByteArray) : Except String (Array (String × Array Posting)) := do
@@ -426,14 +430,14 @@ def postings (ix : DiskIndex) (term : String) : IO (Array Posting) := do
 def readIds (ix : DiskIndex) : IO (Array String) := do
   let p := ix.dir / "ids.txt"
   if ← p.pathExists then
-    let ids ← IO.ofExcept (parseIds (← IO.FS.readFile p))
+    let ids ← IO.ofExcept (parseIdsBytes (← IO.FS.readBinFile p))
     if ids.size == ix.numDocs then return ids
   let mut out := #[]
   let numChunks := (ix.numDocs + ix.info.chunk - 1) / ix.info.chunk
   for c in [0:numChunks] do
     for line in (← IO.FS.readFile (chunkPath ix.dir c)).splitOn "\n" do
       if line.isEmpty then continue
-      out := out.push (← IO.ofExcept (Json.parse line >>= Doc.fromJson?)).id
+      out := out.push (← IO.ofExcept (FastJson.parse line >>= Doc.fromJson?)).id
   return out
 
 def search (ix : DiskIndex) (query : String) (limit : Nat := 10) (w : Weights := {}) (p : Bm25 := {}) :
@@ -448,12 +452,12 @@ def lineStarts (b : ByteArray) : Array Nat := Id.run do
     if b[i]! == 10 && i + 1 < b.size then out := out.push (i + 1)
   return out
 
-/-- 從文件塊讀第 `k` 行。 -/
-private def lineAt (data : ByteArray) (starts : Array Nat) (k : Nat) : Option String :=
+/-- 文件塊第 `k` 行的位元組範圍。 -/
+private def lineRange (data : ByteArray) (starts : Array Nat) (k : Nat) : Nat × Nat :=
   let a := starts[k]?.getD data.size
   let b := (starts[k + 1]?.map (· - 1)).getD
     (if data.size > 0 && data[data.size - 1]! == 10 then data.size - 1 else data.size)
-  String.fromUTF8? (data.extract a b)
+  (a, b)
 
 /-- 讀多份文件，同一塊只讀一次；有位置檔時只解析需要的那幾行。
 `body := false` 時不讀內文（內文分開存的索引才省得到）。 -/
@@ -473,8 +477,8 @@ def getDocs (ix : DiskIndex) (ids : Array Nat) (body : Bool := true) : IO (Array
           else ix.offsets.extract (c * ix.info.chunk) ((c + 1) * ix.info.chunk)
         cache := cache.insert c (data, starts)
         pure (data, starts)
-    let some line := lineAt data starts k | throw <| IO.userError s!"文件塊 {c} 不是 UTF-8"
-    let mut d ← IO.ofExcept (Json.parse line >>= Doc.fromJson?)
+    let (a, e) := lineRange data starts k
+    let mut d ← IO.ofExcept (Doc.parseBytes data a e |>.mapError (s!"文件塊 {c}：" ++ ·))
     if body then
       if let some boffs := ix.bodyOffsets then
         let (bdata, bstarts) ← match bcache[c]? with
@@ -483,8 +487,8 @@ def getDocs (ix : DiskIndex) (ids : Array Nat) (body : Bool := true) : IO (Array
             let v := (← IO.FS.readBinFile (bodyChunkPath ix.dir c), boffs.extract (c * ix.info.chunk) ((c + 1) * ix.info.chunk))
             bcache := bcache.insert c v
             pure v
-        let some bl := lineAt bdata bstarts k | throw <| IO.userError s!"內文塊 {c} 不是 UTF-8"
-        d := { d with body := ← IO.ofExcept (Json.parse bl >>= fromJson?) }
+        let (a, e) := lineRange bdata bstarts k
+        d := { d with body := ← IO.ofExcept (FastJson.parseStrBytes bdata a e |>.mapError (s!"內文塊 {c}：" ++ ·)) }
     out := out.push d
   return out
 
