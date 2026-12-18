@@ -39,6 +39,14 @@ leansearch index docs.jsonl -o idx --body summary   # 只留內文開頭 300 字
 leansearch index docs.jsonl -o idx --body none      # 不留內文，只有標題、網址、標籤、meta
 ```
 
+實測（2026-12-18 從 GitHub 抓的 1,260 個 Lean repo，至少 10 顆星，描述加 README 共 11.3 MB）：
+
+| `--body` | 總大小 | 文件庫 | 索引 |
+|---|---|---|---|
+| `full` | 14.3 MB | 12.2 MB | 2.1 MB |
+| `summary` | 3.2 MB | 1.0 MB | 2.1 MB |
+| `none` | 2.8 MB | 0.7 MB | 2.1 MB |
+
 抓網頁、解析 HTML：
 
 ```sh
@@ -91,7 +99,39 @@ leansearch index pages.jsonl -o idx --filter config/filter-lean.json
 | `meta` | `meta` 欄位要符合樣式，例如 `{"language": "Lean"}` |
 | `metaMin` | `meta` 數值下限，例如 `{"stars": 10}` |
 
-範例：`config/filter-lean.json`（只留跟 Lean 有關的頁面）、`config/github-lean.json`（從 GitHub topic 頁爬 Lean 專案，只收 repo 首頁）。GitHub 的網頁爬法這裡還沒實際跑過；v0.6 會改用 GitHub API，比爬網頁可靠。
+範例：`config/filter-lean.json`（只留跟 Lean 有關的頁面）、`config/github-lean-web.json`（從 GitHub topic 頁爬 Lean 專案的網頁，沒實際跑過；要收 GitHub 的 repo 建議用下面的 `github` 指令）。
+
+### GitHub 轉接器
+
+用 GitHub 搜尋 API 列出 repo，再從 raw.githubusercontent.com 抓 README 和 `lean-toolchain`：
+
+```sh
+export GITHUB_TOKEN=...          # 沒有也能跑，只是搜尋每分鐘只能 10 次
+leansearch github config/github-lean.json -o repos.jsonl --state gh-state.json
+leansearch index repos.jsonl -o idx --body summary
+leansearch search -i idx lean4 tactic
+```
+
+每個 repo 一份文件：`id` 是 `github:owner/name`，標題是 `owner/name`，內文是描述加 README，
+標籤是 topics 和語言，`meta` 有 `stars`、`forks`、`license`、`pushedAt`、`lean`（`"4"`、`"3"` 或空的）、`toolchain` 等。
+
+| 欄位 | 意思 | 預設 |
+|---|---|---|
+| `query` | GitHub 搜尋語法，例如 `language:Lean`、`topic:lean4 stars:>=10` | 必填 |
+| `createdFrom` / `createdTo` | 建立日期範圍（`createdTo` 空的話是今天） | 2008-01-01 / 今天 |
+| `maxRepos` | 最多收幾個 | 不限 |
+| `fetchReadme` / `readmeMaxChars` | 抓 README、最多留幾個字元 | `true` / 100000 |
+| `detectLean` | 看 `lean-toolchain` / `leanpkg.toml` 判斷 Lean 4 或 3 | `false` |
+| `skipForks` / `skipArchived` | 略過 fork / 封存的 repo | `true` / `false` |
+| `concurrency` | 同時抓幾個 repo 的 README | 4 |
+| `searchDelayMs` | 兩次搜尋的間隔 | 2100 |
+| `filter` | 過濾條件，例如 `{"meta": {"lean": "4"}}` 只留 Lean 4 | 無 |
+
+GitHub 一個查詢最多給 1000 筆，超過時程式會把建立日期的範圍對半切，直到每段不超過 1000 筆。
+被限速時會等一會再試。`--state` 每處理完一頁存一次，中斷後再跑同一個指令就接著做
+（中斷那一頁可能有幾筆重複寫進輸出檔，建索引時同 id 以後面的為準）。
+
+範例：`config/github-lean.json`（所有主要語言是 Lean 的 repo）、`config/github-lean4.json`（至少一顆星的 Lean 4 專案）。
 
 也可以不建索引，直接搜 JSONL（小資料用）：
 
@@ -120,6 +160,7 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/Robots.lean` | robots.txt 解析與判斷 |
 | `LeanSearch/Crawler.lean` | 爬蟲：佇列、條件、禮貌延遲、存檔續爬 |
 | `LeanSearch/Filter.lean` | 內容過濾條件 |
+| `LeanSearch/GitHub.lean` | GitHub 轉接器：搜尋 API、切日期範圍、README、Lean 版本 |
 | `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |

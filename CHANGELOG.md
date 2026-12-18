@@ -1,5 +1,19 @@
 # 變更紀錄
 
+## v0.6.0 (2026-12-18)
+
+GitHub 轉接器。
+
+- `leansearch github <設定檔> -o <repos.jsonl> [--state <狀態檔>] [--max-repos N] [--query Q]`。
+- 用 GitHub 搜尋 API 列 repo；一個查詢超過 1000 筆時把建立日期範圍對半切，直到每段不超過 1000 筆。
+- 從 raw.githubusercontent.com 抓 README（試 `README.md`、`readme.md`、`README.org` 等）、`lean-toolchain`、`leanpkg.toml`，判斷 Lean 4 或 Lean 3。
+- token 從環境變數讀（預設 `GITHUB_TOKEN`），只送給 API；被限速（403/429）或伺服器錯誤時等一會再試。
+- 同時抓幾個 repo 的 README（`concurrency`，預設 4）。
+- 狀態每頁存一次，可以接著跑；可套用過濾條件，例如只留 Lean 4。
+- 設定檔範例：`config/github-lean.json`、`config/github-lean4.json`；v0.5 的網頁爬法範例改名為 `config/github-lean-web.json`。
+- 實測 1,260 個至少 10 顆星的 Lean repo：同時抓 4 個時每秒約 2.4 個 repo；879 個 Lean 4、107 個 Lean 3、274 個根目錄沒有版本檔；索引全文 14.3 MB、只留摘要 3.2 MB、不留內文 2.8 MB。
+- 測試 246 個（假的 GitHub API，不連網）。
+
 ## v0.5.0 (2026-12-18)
 
 過濾條件與設定檔。
@@ -9,7 +23,7 @@
 - `leansearch filter <條件.json> <文件…> -o <輸出>`：事後過濾，印出收幾份、不收幾份與原因統計；`--verbose` 逐筆列出。
 - `leansearch index … --filter <條件.json>`：建索引時順便過濾。
 - 純文字 / Markdown 頁面也會抓連結（`[文字](網址)`、`<網址>`、裸網址）。
-- 設定檔範例：`config/filter-lean.json`、`config/github-lean.json`。
+- 設定檔範例：`config/filter-lean.json`、`config/github-lean.json`（v0.6 改名為 `github-lean-web.json`）。
 - 測試 195 個。
 
 ## v0.4.0 (2026-12-18)

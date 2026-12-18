@@ -11,7 +11,8 @@ import LeanSearch.Glob
 import LeanSearch.Robots
 import LeanSearch.Filter
 import LeanSearch.Crawler
+import LeanSearch.GitHub
 
 namespace LeanSearch
-def version : String := "0.5.0"
+def version : String := "0.6.0"
 end LeanSearch

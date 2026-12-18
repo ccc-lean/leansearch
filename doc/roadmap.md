@@ -58,11 +58,12 @@
 - 內容過濾：最短長度、必須包含的詞、排除的詞、語言、Content-Type。
 - 設定檔範例：通用網站、單一網站、「只收 GitHub 上的 Lean 專案」。
 
-### v0.6 GitHub 轉接器
+### v0.6 GitHub 轉接器 ✅
 - 透過 GitHub API 列出 repo（例如 `language:Lean`、topic `lean4`），抓名稱、描述、topics、stars、README。
 - 支援 token（環境變數）、遵守 rate limit、可續抓。
 - 用 `lakefile` / `lean-toolchain` 區分 Lean 4 與 Lean 3。
 - 輸出標準文件 JSONL，交給索引器。
+- 實測 1,260 個至少 10 顆星的 Lean repo：全文 14.3 MB、只留摘要 3.2 MB、不留內文 2.8 MB；照比例推估全部 3.7 萬個，全文不超過約 400 MB，不留內文約 80 MB 以內（星數少的 repo README 通常較短）。
 
 ### v0.7 增量更新
 - 多個索引段（segments）與合併、刪除文件。

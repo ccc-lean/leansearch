@@ -456,7 +456,182 @@ def testTextLinks : TestM Unit := do
   checkEq "text links" ls #["https://a.org/docs", "https://b.org/x", "https://c.org/y", "https://raw.example/u/r/sub/page.md"]
   checkEq "text links none" (textLinks "no links here" none).size 0
 
+/-! ## GitHub 轉接器（假的 API，不連網） -/
+
+structure FakeRepo where
+  full : String
+  created : String
+  stars : Nat
+  fork : Bool := false
+  archived : Bool := false
+
+def fakeRepos : Array FakeRepo := #[
+  { full := "a/one", created := "2020-01-01", stars := 50 },
+  { full := "a/two", created := "2020-01-02", stars := 40 },
+  { full := "b/three", created := "2020-01-03", stars := 30, fork := true },
+  { full := "b/four", created := "2020-01-04", stars := 20 },
+  { full := "c/five", created := "2020-01-05", stars := 10, archived := true },
+  { full := "c/six", created := "2020-01-06", stars := 9 },
+  { full := "d/seven", created := "2020-01-07", stars := 8 },
+  { full := "d/eight", created := "2020-01-08", stars := 7 },
+  { full := "e/nine", created := "2020-01-09", stars := 6 },
+  { full := "e/ten", created := "2020-01-10", stars := 5 },
+  { full := "f/eleven", created := "2020-01-11", stars := 4 },
+  { full := "f/twelve", created := "2020-01-12", stars := 3 }]
+
+def fakeRepoJson (r : FakeRepo) : Json :=
+  Json.mkObj [("full_name", r.full), ("html_url", s!"https://github.com/{r.full}"),
+    ("description", s!"desc of {r.full}"), ("topics", Json.arr #["lean4"]),
+    ("stargazers_count", r.stars), ("forks_count", 1), ("language", "Lean"),
+    ("default_branch", "main"), ("created_at", r.created ++ "T00:00:00Z"),
+    ("pushed_at", "2024-01-01T00:00:00Z"), ("license", Json.mkObj [("spdx_id", "MIT")]),
+    ("archived", r.archived), ("fork", r.fork)]
+
+/-- 假的 GitHub：搜尋 API 依 `created:` 範圍過濾、每個查詢最多回 `cap` 筆；
+第一次搜尋回 403（限速）。 -/
+def fakeGitHub (cap : Nat) (calls : IO.Ref (Array String)) : IO Fetcher := do
+  let first ← IO.mkRef true
+  return fun url hs => do
+    calls.modify (·.push url)
+    if url.startsWith "https://api.test/search/repositories" then
+      if ← first.get then
+        first.set false
+        return { url, status := 403, headers := #[("retry-after", "1")], body := "rate limit" }
+      unless hs.contains "Authorization: Bearer T" do
+        return { url, status := 401, body := "no token" }
+      let q := (queryParam? url "q").getD ""
+      let page := ((queryParam? url "page").bind String.toNat?).getD 1
+      let per := ((queryParam? url "per_page").bind String.toNat?).getD 30
+      let range := ((q.splitOn "created:")[1]?).getD ""
+      let (lo, hi) := match range.splitOn ".." with
+        | [a, b] => (a, b)
+        | _ => ("0000", "9999")
+      let hits := fakeRepos.filter fun r => lo ≤ r.created && r.created ≤ hi
+      let shown := hits.extract 0 cap
+      let items := shown.extract ((page - 1) * per) (page * per)
+      let body := Json.mkObj [("total_count", hits.size), ("incomplete_results", false),
+        ("items", Json.arr (items.map fakeRepoJson))]
+      return { url, status := 200, contentType := "application/json", body := body.compress }
+    if hs.any (·.startsWith "Authorization") then
+      return { url, status := 500, body := "token sent to raw" }
+    let files : List (String × String) := [
+      ("a/one/main/README.md", "# One\nA Lean 4 library for groups."),
+      ("a/one/main/lean-toolchain", "leanprover/lean4:v4.9.0\n"),
+      ("a/two/main/readme.md", "two readme lowercase"),
+      ("a/two/main/leanpkg.toml", "[package]\nname = \"two\"\nlean_version = \"3.4.2\"\n"),
+      ("b/four/main/README.md", "four")]
+    match files.find? (fun (p, _) => url == s!"https://raw.test/{p}") with
+    | some (_, b) => return { url, status := 200, contentType := "text/plain", body := b }
+    | none => return { url, status := 404, body := "404" }
+
+def ghTestCfg : GhConfig := {
+  query := "language:Lean"
+  createdFrom := "2020-01-01"
+  createdTo := "2020-01-31"
+  perPage := 2
+  maxPerQuery := 5
+  detectLean := true
+  searchDelayMs := 0
+  rawDelayMs := 0
+  apiBase := "https://api.test"
+  rawBase := "https://raw.test" }
+
+def runFakeGitHub (cfg : GhConfig) (st? : Option GhState := none) :
+    IO (Array Doc × GhState × Array String × Array Nat × Array String) := do
+  let calls ← IO.mkRef #[]
+  let docs ← IO.mkRef #[]
+  let logs ← IO.mkRef #[]
+  let sleeps ← IO.mkRef #[]
+  let clock ← IO.mkRef 0
+  let env : GhEnv := {
+    fetch := ← fakeGitHub cfg.maxPerQuery calls
+    emit := fun d => docs.modify (·.push d)
+    log := fun m => logs.modify (·.push m)
+    apiHeaders := #["Authorization: Bearer T"]
+    sleepMs := fun ms => do sleeps.modify (·.push ms); clock.modify (· + ms)
+    nowMs := clock.get }
+  let lo := (parseDay? cfg.createdFrom).get!
+  let hi := (parseDay? cfg.createdTo).get!
+  let st ← runGitHub cfg env (st?.getD (GhState.init lo hi))
+  return (← docs.get, st, ← logs.get, ← sleeps.get, ← calls.get)
+
+def testGitHub : TestM Unit := do
+  -- 日期
+  checkEq "epoch" (daysFromCivil 1970 1 1) 0
+  checkEq "day roundtrip" (formatDay (daysFromCivil 2024 2 29)) "2024-02-29"
+  checkEq "day parse" ((parseDay? "2000-03-01").map formatDay) (some "2000-03-01")
+  checkEq "day next" (formatDay ((parseDay? "2023-12-31").get! + 1)) "2024-01-01"
+  checkEq "day bad" (parseDay? "2024-13-01") none
+  checkEq "day before epoch" (formatDay (daysFromCivil 1969 12 31)) "1969-12-31"
+  -- 網址編碼
+  checkEq "pct encode" (percentEncode "language:Lean stars:>=10") "language%3ALean%20stars%3A%3E%3D10"
+  checkEq "pct roundtrip" (percentDecode (percentEncode "主題 topic:lean4")) "主題 topic:lean4"
+  checkEq "pct plus" (percentDecode "a+b%2Bc") "a b+c"
+  checkEq "query param" (queryParam? "https://x/s?q=a%20b&page=3" "page") (some "3")
+  checkEq "leanpkg version" (leanpkgVersion "[package]\nlean_version = \"leanprover-community/lean:3.51.1\"") "leanprover-community/lean:3.51.1"
+  -- 重試
+  checkEq "retry after" (retryDelay { url := "", status := 403, headers := #[("retry-after", "7")] } 0) (some 7500)
+  checkEq "retry remaining 0" (retryDelay { url := "", status := 403, headers := #[("x-ratelimit-remaining", "0")] } 0) (some 60000)
+  checkEq "no retry 404" (retryDelay { url := "", status := 404 } 0) none
+  checkEq "no retry plain 403" (retryDelay { url := "", status := 403, body := "forbidden" } 0) none
+  checkEq "retry 502" (retryDelay { url := "", status := 502 } 2) (some 4000)
+  -- 設定檔
+  let parse (s : String) := Json.parse s >>= GhConfig.fromJson?
+  check "gh cfg ok" (match parse "{\"query\":\"language:Lean\",\"detectLean\":true}" with
+    | .ok c => c.detectLean && c.perPage == 100 && c.maxPerQuery == 1000 | _ => false)
+  check "gh cfg no query" (parse "{}").toBool.not
+  check "gh cfg bad date" (parse "{\"query\":\"x\",\"createdFrom\":\"2020-1\"}").toBool.not
+  check "gh cfg bad perPage" (parse "{\"query\":\"x\",\"perPage\":500}").toBool.not
+  -- 整個流程：超過上限就切日期範圍，fork 略過，限速會等
+  let (docs, st, logs, sleeps, calls) ← runFakeGitHub ghTestCfg
+  let ids := docs.map (·.id)
+  checkEq "gh count" docs.size 11
+  checkEq "gh unique" (Std.HashSet.ofArray ids).size 11
+  check "gh fork skipped" (!ids.contains "github:b/three")
+  check "gh archived kept" (ids.contains "github:c/five")
+  checkEq "gh skipped" st.skipped 1
+  check "gh done" st.done
+  check "gh split" (logs.any (·.contains "切成兩段"))
+  check "gh waited for rate limit" (sleeps.contains 1500)
+  let one := docs.find? (·.id == "github:a/one")
+  check "gh one" (one.isSome)
+  if let some d := one then
+    checkEq "gh title" d.title "a/one"
+    checkEq "gh url" d.url "https://github.com/a/one"
+    check "gh body" (d.body.startsWith "desc of a/one\n\n# One")
+    checkEq "gh tags" d.tags #["lean4", "lean"]
+    checkEq "gh lean4" (d.extra.getObjValAs? String "lean" |>.toOption) (some "4")
+    checkEq "gh toolchain" (d.extra.getObjValAs? String "toolchain" |>.toOption) (some "leanprover/lean4:v4.9.0")
+    checkEq "gh stars" (d.extra.getObjValAs? Nat "stars" |>.toOption) (some 50)
+    checkEq "gh license" (d.extra.getObjValAs? String "license" |>.toOption) (some "MIT")
+  if let some d := docs.find? (·.id == "github:a/two") then
+    checkEq "gh lean3" (d.extra.getObjValAs? String "lean" |>.toOption) (some "3")
+    checkEq "gh lean3 version" (d.extra.getObjValAs? String "toolchain" |>.toOption) (some "3.4.2")
+    checkEq "gh readme name" (d.extra.getObjValAs? String "readme" |>.toOption) (some "readme.md")
+  else check "gh two" false
+  if let some d := docs.find? (·.id == "github:f/twelve") then
+    checkEq "gh no readme" d.body "desc of f/twelve"
+    checkEq "gh lean unknown" (d.extra.getObjValAs? String "lean" |>.toOption) (some "")
+  else check "gh twelve" false
+  let (dc1, _, _, _, _) ← runFakeGitHub { ghTestCfg with concurrency := 1 }
+  checkEq "gh concurrency 1 same" (dc1.map (·.id)) ids
+  -- 收滿就停，存狀態後接著跑，結果一樣
+  let (d1, s1, _, _, _) ← runFakeGitHub { ghTestCfg with maxRepos := 3 }
+  checkEq "gh partial" d1.size 3
+  check "gh partial not done" (!s1.done)
+  let s1' := (GhState.fromJson? s1.toJson).toOption.get!
+  checkEq "gh state roundtrip" s1'.toJson.compress s1.toJson.compress
+  let (d2, s2, _, _, _) ← runFakeGitHub ghTestCfg (some s1')
+  let all := (d1 ++ d2).map (·.id)
+  checkEq "gh resume total" all.size 11
+  checkEq "gh resume unique" (Std.HashSet.ofArray all).size 11
+  check "gh resume done" s2.done
+  -- 過濾條件
+  let (d3, s3, _, _, _) ← runFakeGitHub { ghTestCfg with filter := { metaMin := #[("stars", 20)] } }
+  checkEq "gh filter" (d3.map (·.id)) #["github:a/one", "github:a/two", "github:b/four"]
+  checkEq "gh filter skipped" s3.skipped 9
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

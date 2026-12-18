@@ -1,0 +1,49 @@
+{
+  "seeds": [
+    "https://github.com/topics/lean4",
+    "https://github.com/topics/lean",
+    "https://github.com/topics/mathlib"
+  ],
+  "allowHosts": ["github.com"],
+  "include": [
+    "https://github.com/topics/*",
+    "https://github.com/*/*"
+  ],
+  "exclude": [
+    "https://github.com/*/*/*",
+    "https://github.com/*/*?*",
+    "https://github.com/topics/*/*",
+    "https://github.com/login*",
+    "https://github.com/signup*",
+    "https://github.com/features*",
+    "https://github.com/enterprise*",
+    "https://github.com/pricing*",
+    "https://github.com/sponsors/*",
+    "https://github.com/orgs/*",
+    "https://github.com/settings*",
+    "https://github.com/marketplace*",
+    "https://github.com/collections*",
+    "https://github.com/explore*",
+    "https://github.com/about*",
+    "https://github.com/site/*",
+    "https://github.com/customer-stories*",
+    "https://github.com/solutions*",
+    "https://github.com/resources*",
+    "https://github.com/security*",
+    "https://github.com/readme*",
+    "https://github.com/trending*",
+    "https://github.com/team*",
+    "https://github.com/apps/*"
+  ],
+  "maxPages": 2000,
+  "maxDepth": 2,
+  "delayMs": 2000,
+  "respectRobots": true,
+  "filter": {
+    "minChars": 80,
+    "mustContainAny": ["lean", "lean4", "lake", "mathlib", "lakefile"],
+    "mustNotContain": ["leanpkg.toml"],
+    "include": ["https://github.com/*/*"],
+    "exclude": ["https://github.com/topics/*"]
+  }
+}

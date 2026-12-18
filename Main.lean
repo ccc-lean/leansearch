@@ -16,6 +16,7 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
                                               解析本機 HTML 檔
   leansearch filter <條件.json> <docs.jsonl…> -o <輸出.jsonl> [--verbose]
                                               依過濾條件挑文件（條件檔可以是爬蟲設定檔）
+  leansearch github <github.json> -o <repos.jsonl> [--state <state.json>] [--max-repos N] [--query Q] [--quiet]
   leansearch crawl <crawl.json> -o <pages.jsonl> [--state <state.json>] [--max-pages N] [--quiet]
                                               依爬蟲條件爬網頁，文件附加到輸出檔；
                                               有 --state 時可中斷後接著爬
@@ -29,7 +30,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -235,6 +236,52 @@ def cmdCrawl (a : Args) : IO UInt32 := do
   IO.eprintln s!"完成：抓了 {fin.fetched} 頁，收錄 {fin.emitted} 份文件，佇列剩 {fin.queue.size - fin.head} 個網址"
   return 0
 
+def today : IO String := do
+  let out ← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%d"] }
+  return out.stdout.trimAscii.toString
+
+def cmdGithub (a : Args) : IO UInt32 := do
+  let some (cfgPath : String) := a.pos[0]? | IO.eprintln "請給 GitHub 設定檔"; return 2
+  let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定輸出的 JSONL 檔"; return 2
+  let mut cfg ← IO.ofExcept (Json.parse (← IO.FS.readFile cfgPath) >>= GhConfig.fromJson?)
+  if let some n ← IO.ofExcept (a.nat "--max-repos") then cfg := { cfg with maxRepos := n }
+  if let some q := a.opts["--query"]? then cfg := { cfg with query := q }
+  if cfg.createdTo.isEmpty then cfg := { cfg with createdTo := ← today }
+  let some lo := parseDay? cfg.createdFrom | IO.eprintln "createdFrom 不是日期"; return 2
+  let some hi := parseDay? cfg.createdTo | IO.eprintln s!"createdTo 不是日期：{cfg.createdTo}"; return 2
+  let quiet := a.has "--quiet"
+  let statePath := a.opts["--state"]?
+  let mut st := GhState.init lo hi
+  if let some sp := statePath then
+    if ← System.FilePath.pathExists (System.FilePath.mk sp) then
+      st ← IO.ofExcept (Json.parse (← IO.FS.readFile sp) >>= GhState.fromJson?)
+      IO.eprintln s!"接續：已收 {st.emitted} 個 repo，還有 {st.ranges.size} 段日期範圍"
+  let mut apiHeaders := #["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"]
+  match ← IO.getEnv cfg.tokenEnv with
+  | some t =>
+    if !t.trimAscii.isEmpty then
+      apiHeaders := apiHeaders.push s!"Authorization: Bearer {t.trimAscii}"
+  | none =>
+    IO.eprintln s!"沒有 {cfg.tokenEnv}：搜尋每分鐘只能 10 次，間隔改成 6.5 秒"
+    cfg := { cfg with searchDelayMs := max cfg.searchDelayMs 6500 }
+  let h ← IO.FS.Handle.mk out .append
+  let saveState (s : GhState) : IO Unit := do
+    if let some sp := statePath then
+      IO.FS.writeFile sp (s.toJson.compress ++ "\n")
+  let env : GhEnv := {
+    fetch := curlFetcher {}
+    apiHeaders := apiHeaders
+    emit := fun d => do
+      h.putStrLn d.toJson.compress
+      h.flush
+      unless quiet do IO.eprintln s!"收錄 {d.title}"
+    log := fun m => unless quiet do IO.eprintln m
+    checkpoint := saveState }
+  let fin ← runGitHub cfg env st
+  let rest := if fin.done then "" else "（還沒全部列完，可以用 --state 接著跑）"
+  IO.eprintln (s!"完成：搜尋 {fin.searches} 次，收錄 {fin.emitted} 個 repo，略過 {fin.skipped} 個" ++ rest)
+  return 0
+
 def run (cmd : String) (rest : List String) : IO UInt32 := do
   let a ← IO.ofExcept (parseArgs rest)
   match cmd with
@@ -244,6 +291,7 @@ def run (cmd : String) (rest : List String) : IO UInt32 := do
   | "fetch" => cmdFetch a
   | "extract" => cmdExtract a
   | "crawl" => cmdCrawl a
+  | "github" => cmdGithub a
   | "filter" => cmdFilter a
   | _ => IO.eprint usage; return 2
 
