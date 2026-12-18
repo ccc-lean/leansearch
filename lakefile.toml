@@ -1,0 +1,14 @@
+name = "leansearch"
+version = "0.1.0"
+defaultTargets = ["leansearch"]
+
+[[lean_lib]]
+name = "LeanSearch"
+
+[[lean_exe]]
+name = "leansearch"
+root = "Main"
+
+[[lean_exe]]
+name = "tests"
+root = "Tests"
