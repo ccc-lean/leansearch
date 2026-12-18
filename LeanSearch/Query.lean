@@ -197,23 +197,35 @@ def metaValue? (d : Doc) (key : String) : Option Json :=
   | .ok v => some v
   | .error _ => none
 
-/-- 用 meta 鍵的值（沒有這個鍵時是 `none`）判斷條件。 -/
-def MetaCond.checkVal (c : MetaCond) (v : Option Json) : Bool :=
+/-- 條件的值先解析好（數字、轉小寫），逐份文件檢查時不必重來。 -/
+structure MetaCheck where
+  key : String
+  op : CmpOp
+  num : Option Float
+  pat : String
+
+def MetaCond.prepare (c : MetaCond) : MetaCheck :=
+  { key := c.key, op := c.op, num := parseFloat? c.value, pat := c.value.toLower }
+
+def MetaCheck.run (c : MetaCheck) (v : Option Json) : Bool :=
   match v with
   | none => false
   | some v =>
-    match c.op, jsonNum v, parseFloat? c.value with
+    match c.op, jsonNum v, c.num with
     | .eq, some x, some y => x == y
     | .lt, some x, some y => x < y
     | .le, some x, some y => x ≤ y
     | .gt, some x, some y => x > y
     | .ge, some x, some y => x ≥ y
     | .eq, _, _ => match jsonText v with
-      | some s => globMatch c.value.toLower s.toLower
+      | some s => globMatch c.pat s.toLower
       | none => match v with
-        | .arr xs => xs.any fun x => (jsonText x).any fun s => globMatch c.value.toLower s.toLower
+        | .arr xs => xs.any fun x => (jsonText x).any fun s => globMatch c.pat s.toLower
         | _ => false
     | _, _, _ => false
+
+/-- 用 meta 鍵的值（沒有這個鍵時是 `none`）判斷條件。 -/
+def MetaCond.checkVal (c : MetaCond) (v : Option Json) : Bool := c.prepare.run v
 
 def MetaCond.check (c : MetaCond) (d : Doc) : Bool :=
   c.checkVal (metaValue? d c.key)
@@ -362,26 +374,87 @@ private def bm25Term (stats : CorpusStats) (avg : Float) (df : Nat) (c len : Fie
   let l := len.weighted w
   idf stats.numDocs df * (tf * (p.k1 + 1) / (tf + p.k1 * (1 - p.b + p.b * l / avg)))
 
+/-- postings 依文件編號排好；回傳陣列的第 `d` 格是文件 `d` 在 postings 的位置 + 1，沒有就是 0。 -/
+def postingSlots (ps : Array Posting) : Array Nat := Id.run do
+  let some last := ps.back? | return #[]
+  let mut slot := Array.replicate (last.doc + 1) 0
+  for p in ps, j in [0:ps.size] do
+    slot := slot.set! p.doc (j + 1)
+  return slot
+
+/-- 把 `a[lo, hi)` 依 `p` 分成三段（大於、等於、小於），回傳等於那段的起訖。 -/
+private def partition3 (a : FloatArray) (lo hi : Nat) (p : Float) : FloatArray × Nat × Nat := Id.run do
+  let mut a := a
+  let mut lt := lo
+  let mut i := lo
+  let mut gt := hi
+  while i < gt do
+    let x := a.get! i
+    if x > p then
+      let y := a.get! lt
+      a := (a.set! lt x).set! i y
+      lt := lt + 1
+      i := i + 1
+    else if x < p then
+      gt := gt - 1
+      let y := a.get! gt
+      a := (a.set! gt x).set! i y
+    else i := i + 1
+  return (a, lt, gt)
+
+/-- 第 `k` 大的值（從 0 算）；`k` 要小於 `a.size`。 -/
+def kthLargest (a : FloatArray) (k : Nat) : Float := Id.run do
+  let mut a := a
+  let mut lo := 0
+  let mut hi := a.size
+  for _ in [0:a.size + 1] do
+    if hi ≤ lo + 1 then break
+    let p := a.get! ((lo + hi) / 2)
+    let (a', eqLo, eqHi) := partition3 a lo hi p
+    a := a'
+    if k < eqLo then hi := eqLo
+    else if k < eqHi then return p
+    else lo := eqHi
+  return a.get! lo
+
+/-- 依分數由高到低、同分依文件編號，取前 `k` 名；和整個排序後取前 `k` 名相同。 -/
+def topScored (xs : Array (Nat × Float)) (k : Nat) : Array (Nat × Float) :=
+  let cmp := fun (a b : Nat × Float) => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1)
+  if k == 0 then #[]
+  else if xs.size ≤ k then xs.qsort cmp
+  else
+    let v := kthLargest ⟨xs.map (·.2)⟩ (k - 1)
+    ((xs.filter (·.2 ≥ v)).qsort cmp).extract 0 k
+
 def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResult := do
   let toks := q.scoringTokens
   let exToks := (q.excluded.foldl (· ++ ·) #[]).filter (!toks.contains ·)
   let allToks := toks ++ exToks
   let tps ← s.postingsFor allToks
-  let mut tf : Std.HashMap String (Std.HashMap Nat FieldCounts) := {}
+  -- postings 依文件編號排好，查某份文件的次數用二分搜尋，不另建雜湊表
+  -- 每個詞另建「文件編號 → postings 位置 + 1」的陣列，查某份文件的次數不必搜尋
+  let mut tp : Std.HashMap String (Array Posting × Array Nat) := {}
   let mut df : Std.HashMap String Nat := {}
   for t in allToks, ps in tps do
     df := df.insert t ps.size
-    tf := tf.insert t (ps.foldl (fun m p => m.insert p.doc p.counts) {})
-  let counts (t : String) (d : Nat) : Option FieldCounts := (tf.getD t {})[d]?
+    tp := tp.insert t (ps, postingSlots ps)
+  let counts (t : String) (d : Nat) : Option FieldCounts :=
+    match tp[t]? with
+    | some (ps, slot) => match slot[d]? with
+      | some (j + 1) => ps[j]?.map (·.counts)
+      | _ => none
+    | none => none
   let has (d : Nat) (g : Array String) : Bool := g.all fun t => (counts t d).isSome
   let inTitle (d : Nat) (g : Array String) : Bool := g.all fun t => (counts t d).any (·.title > 0)
   let inTags (d : Nat) (g : Array String) : Bool := g.all fun t => (counts t d).any (·.tags > 0)
   -- 候選文件
   let cands ← if toks.isEmpty then s.allDocs else do
-    let mut set : Std.HashSet Nat := {}
-    for t in toks do
-      for (d, _) in tf.getD t {} do set := set.insert d
-    pure set.toArray
+    if h : toks.size = 1 then pure (((tp[toks[0]]?).map (·.1)).getD #[] |>.map (·.doc))
+    else
+      let mut set : Std.HashSet Nat := {}
+      for t in toks do
+        for p in ((tp[t]?).map (·.1)).getD #[] do set := set.insert p.doc
+      pure set.toArray
   let base (d : Nat) : Bool :=
     q.required.all (has d) && !(q.excluded.any (has d)) && q.phraseTokens.all (has d) &&
     q.titleTerms.all (inTitle d) && q.tagTerms.all (inTags d)
@@ -403,7 +476,10 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
     for t in toks do
       if let some c := counts t d then sc := sc + bm25Term s.stats avg (df.getD t 0) c len o.weights o.bm25
     return (d, sc)
-  let sorted := scored.qsort fun a b => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1)
+  -- 只有條件時分數都是 0、候選已依編號排好；有詞時先只排前面幾名，第二輪不夠用再全部排
+  let byScore := fun (a b : Nat × Float) => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1)
+  let mut sorted := if toks.isEmpty then scored else topScored scored (4 * max o.window o.limit + 64)
+  let mut unsorted : Bool := sorted.size < scored.size
   -- 第二輪：讀文件，檢查 meta / site / 片語，加上片語、詞距、meta 加權
   -- 只有條件沒有詞時，排序全靠第二輪，所以每份候選都要看
   let window := if toks.isEmpty then sorted.size else max o.window o.limit
@@ -471,9 +547,14 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
       | .val (.str s) => s
       | _ => ""
     | _, _ => ""
+  let metaChecks := q.metas.map (·.prepare)
   let mut out : Array Result := #[]
   let mut i := 0
-  while i < sorted.size && out.size < window do
+  while (i < sorted.size || unsorted) && out.size < window do
+    if i ≥ sorted.size then
+      sorted := scored.qsort byScore
+      unsorted := false
+      continue
     let batch := sorted.extract i (i + max 16 (min 256 (window - out.size)))
     -- 先用欄位或不含內文的文件做 meta / site 過濾，需要片語或詞距時才讀通過者的內文
     let toRead := (batch.map (·.1)).filter needDoc
@@ -481,7 +562,7 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
       Std.HashMap.ofList (toRead.toList.zip (← s.getDocs toRead false).toList)
     let pass := batch.filterMap fun (d, sc) =>
       let doc := light[d]?
-      if q.metas.all (fun c => c.checkVal (metaOf d doc c.key)) &&
+      if metaChecks.all (fun c => c.run (metaOf d doc c.key)) &&
           (q.sites.isEmpty || q.sites.any (siteMatches · (urlOf d doc))) then some (d, sc, doc)
       else none
     let docs ← if needUnits && !pass.isEmpty then (·.map some) <$> s.getDocs (pass.map (·.1)) true

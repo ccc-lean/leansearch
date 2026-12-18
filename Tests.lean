@@ -248,6 +248,25 @@ def testStream : TestM Unit := do
     check s!"stream = mem {jobs} {bs}" (← sameTree a b)
   IO.FS.removeDirAll base
 
+def testRankHelpers : TestM Unit := do
+  let ps : Array Posting := #[⟨2, 0, 0, 1⟩, ⟨5, 1, 0, 2⟩, ⟨9, 0, 0, 3⟩]
+  checkEq "slots" (postingSlots ps) #[0, 0, 1, 0, 0, 2, 0, 0, 0, 3]
+  checkEq "slots empty" (postingSlots #[]) #[]
+  checkEq "kth" (kthLargest ⟨#[3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]⟩ 2) 5.0
+  checkEq "kth ties" (kthLargest ⟨#[1.0, 1.0, 1.0, 1.0]⟩ 3) 1.0
+  let cmp := fun (a b : Nat × Float) => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1)
+  let mut seed := 7
+  let mut ok := true
+  for n in [0, 1, 5, 40, 300] do
+    let mut xs : Array (Nat × Float) := #[]
+    for i in [0:n] do
+      seed := (seed * 1103515245 + 12345) % 2147483648
+      xs := xs.push (i, ((seed / 65536) % 9).toFloat)
+    let ys := xs.reverse
+    for k in [0, 1, 3, 10, 64, 500] do
+      if topScored ys k != (ys.qsort cmp).extract 0 k then ok := false
+  check "topScored = sort prefix" ok
+
 def testColumns : TestM Unit := do
   let rt (j : Json) : Option Json :=
     match decodeCell { data := encodeCell j } with
@@ -311,6 +330,17 @@ def testBinary : TestM Unit := do
   checkEq "fnv1a" (fnv1a "a") 0xe40c292c
   let ps : Array Posting := #[⟨0, 0, 0, 1⟩, ⟨5, 2, 0, 3⟩, ⟨6, 0, 1, 0⟩, ⟨1000, 0, 0, 7⟩]
   checkEq "postings roundtrip" (decodePostings (encodePostings ps) ps.size) (some ps)
+  let big : Array Posting := (Array.range 300).map fun i => ⟨i * 997, i % 3, i % 2, i * 1000⟩
+  checkEq "postings roundtrip big" (decodePostings (encodePostings big) big.size) (some big)
+  checkEq "postings wrong df" (decodePostings (encodePostings ps) 3) none
+  checkEq "postings truncated" (decodePostings ((encodePostings ps).extract 0 5) ps.size) none
+  checkEq "postings empty" (decodePostings .empty 0) (some #[])
+  check "varint inline long" ((Reader.varint { data := ByteArray.empty.pushVarint 300000 }).map (·.1) == some 300000)
+  let sk := (ByteArray.empty.pushStr "b").pushStr "搜"
+  checkEq "cmpStr" ((Reader.cmpStr { data := sk } "a".toUTF8).map (·.1)) (some .gt)
+  checkEq "cmpStr eq" ((Reader.cmpStr { data := sk } "b".toUTF8).map (·.1)) (some .eq)
+  checkEq "cmpStr prefix" ((Reader.cmpStr { data := sk } "bb".toUTF8).map (·.1)) (some .lt)
+  checkEq "cmpStr utf8" (((Reader.cmpStr { data := sk } "b".toUTF8).bind fun (_, r) => r.cmpStr "z".toUTF8).map (·.1)) (some .gt)
   let shard := encodeShard #[("alpha", #[ps[0]!]), ("beta", ps), ("gamma", #[ps[3]!])]
   checkEq "shard hit" (lookupShard shard "beta" |>.toOption) (some ps)
   checkEq "shard miss middle" (lookupShard shard "bb" |>.toOption) (some #[])
@@ -1264,6 +1294,6 @@ def testServer : TestM Unit := do
   check "socket bad" (out.startsWith "HTTP/1.1 400") out
 
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testColumns; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
+  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testRankHelpers; testColumns; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

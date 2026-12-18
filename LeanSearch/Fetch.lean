@@ -14,7 +14,7 @@ namespace LeanSearch
 open Lean
 
 structure FetchOptions where
-  userAgent : String := "leansearch/1.5 (+https://github.com/ccc-lean/leansearch)"
+  userAgent : String := "leansearch/1.6 (+https://github.com/ccc-lean/leansearch)"
   timeoutSec : Nat := 20
   maxBytes : Nat := 5000000
   maxRedirects : Nat := 5

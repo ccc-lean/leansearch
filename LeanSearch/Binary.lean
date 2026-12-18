@@ -28,9 +28,7 @@ structure Reader where
 
 namespace Reader
 
-def atEnd (r : Reader) : Bool := r.pos ≥ r.data.size
-
-def varint (r : Reader) : Option (Nat × Reader) := Id.run do
+def varintSlow (r : Reader) : Option (Nat × Reader) := Id.run do
   let mut pos := r.pos
   let mut n := 0
   let mut shift := 1
@@ -43,7 +41,17 @@ def varint (r : Reader) : Option (Nat × Reader) := Id.run do
     shift := shift * 0x80
   return none
 
-def bytes (r : Reader) (len : Nat) : Option (ByteArray × Reader) :=
+def atEnd (r : Reader) : Bool := r.pos ≥ r.data.size
+
+@[inline] def varint (r : Reader) : Option (Nat × Reader) :=
+  -- 常見的一個位元組直接處理；`@[inline]` 讓呼叫端不必配置回傳的配對
+  if h : r.pos < r.data.size then
+    let b := r.data[r.pos]
+    if b < 0x80 then some (b.toNat, { r with pos := r.pos + 1 })
+    else varintSlow r
+  else none
+
+@[inline] def bytes (r : Reader) (len : Nat) : Option (ByteArray × Reader) :=
   if r.pos + len ≤ r.data.size then
     some (r.data.extract r.pos (r.pos + len), { r with pos := r.pos + len })
   else none
@@ -54,7 +62,25 @@ def str (r : Reader) : Option (String × Reader) := do
   let s ← String.fromUTF8? bs
   return (s, r)
 
-def skip (r : Reader) (len : Nat) : Option Reader :=
+/-- 讀一個字串，但不轉成 `String`，直接和 `key`（UTF-8 位元組）比大小；
+比的是位元組順序，和 UTF-8 字串的字典順序相同。 -/
+def cmpStr (r : Reader) (key : ByteArray) : Option (Ordering × Reader) := do
+  let (len, r) ← r.varint
+  if r.pos + len > r.data.size then none
+  let n := min len key.size
+  let mut i := 0
+  let mut o := Ordering.eq
+  while i < n do
+    let a := r.data.get! (r.pos + i)
+    let b := key.get! i
+    if a != b then
+      o := compare a b
+      break
+    i := i + 1
+  if o == .eq then o := compare len key.size
+  return (o, { r with pos := r.pos + len })
+
+@[inline] def skip (r : Reader) (len : Nat) : Option Reader :=
   if r.pos + len ≤ r.data.size then some { r with pos := r.pos + len } else none
 
 def magic (r : Reader) (m : String) : Option Reader := do

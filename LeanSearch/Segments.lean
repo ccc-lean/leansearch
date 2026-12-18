@@ -207,9 +207,11 @@ def postingsFor (mi : MultiIndex) (terms : Array String) : IO (Array (Array Post
   for s in mi.segs do
     let tps ← s.disk.postingsFor terms
     for ps in tps, j in [0:tps.size] do
-      let live := ps.filterMap fun p =>
-        if s.isLive p.doc then some { p with doc := p.doc + s.base } else none
-      acc := acc.modify j (· ++ live)
+      let live :=
+        if s.base == 0 && s.dead.isEmpty then ps
+        else ps.filterMap fun p =>
+          if s.isLive p.doc then some { p with doc := p.doc + s.base } else none
+      acc := acc.modify j fun a => if a.isEmpty then live else a ++ live
   return acc
 
 def search (mi : MultiIndex) (query : String) (limit : Nat := 10) (w : Weights := {})
@@ -243,9 +245,9 @@ def column (mi : MultiIndex) (key : Option String) : IO (Option (Nat → MetaCel
   for s in mi.segs do
     let some c ← s.disk.column key | return none
     cols := cols.push c
-  return some fun g => match mi.locate g with
-    | some (k, l) => (cols[k]?.bind (·[l]?)).getD .unknown
-    | none => .unknown
+  -- 全域編號 = 分段的 base + 分段內編號，分段依序接起來，所以直接把各分段的欄位接成一個陣列
+  let all := if h : cols.size = 1 then cols[0] else cols.foldl (· ++ ·) #[]
+  return some fun g => all[g]?.getD .unknown
 
 /-- 所有分段的總 postings 數（含已刪除的）。 -/
 def countPostings (mi : MultiIndex) : IO Nat :=

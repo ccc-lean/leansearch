@@ -247,25 +247,45 @@ def encodePostings (ps : Array Posting) : ByteArray := Id.run do
     prev := p.doc
   return b
 
-def decodePostings (bs : ByteArray) (df : Nat) : Option (Array Posting) := do
-  let mut r : Reader := { data := bs }
+def decodePostings (bs : ByteArray) (df : Nat) : Option (Array Posting) := Id.run do
+  -- 逐位元組讀，不經 `Reader`（每讀一個 varint 就配置一次物件太慢）。
+  -- k 是正在讀這筆 posting 的第幾個數：0 文件差值×2+旗標、1 內文、2 標題、3 標籤。
   let mut out := Array.mkEmpty df
   let mut prev := 0
-  for _ in [0:df] do
-    let (d, r1) ← r.varint
-    let (b, r2) ← r1.varint
-    r := r2
-    let mut t := 0
-    let mut g := 0
-    if d % 2 == 1 then
-      let (t', r3) ← r.varint
-      let (g', r4) ← r3.varint
-      t := t'
-      g := g'
-      r := r4
-    prev := prev + d / 2
-    out := out.push ⟨prev, t, g, b⟩
-  return out
+  let mut k := 0
+  let mut cur := 0
+  let mut shift := 1
+  let mut d := 0
+  let mut b := 0
+  let mut t := 0
+  for i in [0:bs.size] do
+    let byte := bs[i]!.toNat
+    if byte ≥ 0x80 then
+      cur := cur + (byte - 0x80) * shift
+      shift := shift * 0x80
+    else
+      let v := cur + byte * shift
+      cur := 0
+      shift := 1
+      if k == 0 then
+        d := v
+        k := 1
+      else if k == 1 then
+        b := v
+        if d % 2 == 1 then k := 2
+        else
+          prev := prev + d / 2
+          out := out.push ⟨prev, 0, 0, b⟩
+          k := 0
+      else if k == 2 then
+        t := v
+        k := 3
+      else
+        prev := prev + d / 2
+        out := out.push ⟨prev, t, v, b⟩
+        k := 0
+  if k != 0 || shift != 1 || out.size != df then return none
+  return some out
 
 /-- 把一個分片內的詞（已排序）編成位元組；每個詞給 df 和編碼好的 postings。 -/
 def encodeShardBlocks (terms : Array (String × Nat × ByteArray)) : ByteArray := Id.run do
@@ -359,18 +379,21 @@ def PartedBuilder.toBuilder (pbs : PartedBuilder) : PostingsBuilder :=
 def lookupShard (data : ByteArray) (term : String) : Except String (Array Posting) := do
   let some r := (Reader.magic { data } "LST1") | throw "分片檔格式錯誤"
   let some (n, r) := r.varint | throw "分片檔格式錯誤"
+  let key := term.toUTF8
   let mut r := r
   for _ in [0:n] do
-    let some (t, r1) := r.str | throw "分片檔格式錯誤"
+    let some (o, r1) := r.cmpStr key | throw "分片檔格式錯誤"
     let some (df, r2) := r1.varint | throw "分片檔格式錯誤"
     let some (len, r3) := r2.varint | throw "分片檔格式錯誤"
-    if t == term then
+    match o with
+    | .eq =>
       let some (bs, _) := r3.bytes len | throw "分片檔格式錯誤"
       let some ps := decodePostings bs df | throw "postings 格式錯誤"
       return ps
-    if t > term then return #[]   -- 已排序，後面不會有
-    let some r4 := r3.skip len | throw "分片檔格式錯誤"
-    r := r4
+    | .gt => return #[]   -- 已排序，後面不會有
+    | .lt =>
+      let some r4 := r3.skip len | throw "分片檔格式錯誤"
+      r := r4
   return #[]
 
 /-- 把分片裡所有的詞和 df 列出來（給統計和合併用）。 -/
