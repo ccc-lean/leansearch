@@ -97,17 +97,19 @@ def parseJsonlRange (b : ByteArray) (lo hi : Nat) : Array Doc × Array (Nat × S
     a := e + 1
   return (docs, errs, lineNo)
 
-/-- 讀 JSONL 內容（位元組）。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。
-`jobs` 是平行解析的段數（0 表示用全部核心）；結果和依序解析一樣。 -/
-def parseJsonlBytes (b : ByteArray) (jobs : Nat := 1) : Array Doc × Array String := Id.run do
+/-- 解析 `b` 裡開頭在 `hi` 之前的那些行（`hi` 要是某一行的開頭，或 `b.size + 1` 表示到檔尾），
+切成 `jobs` 段平行解析（0 表示用全部核心）。回傳文件、錯誤（從 1 起算的行號）和行數；
+結果和依序解析一樣。 -/
+def parseJsonlBlock (b : ByteArray) (hi : Nat) (jobs : Nat := 1) :
+    Array Doc × Array (Nat × String) × Nat := Id.run do
   let jobs := Par.resolve jobs
-  -- 每段從某一行的開頭起算；最後一段到 b.size + 1（檔尾那一行也算）
+  -- 每段從某一行的開頭起算
   let mut starts : Array Nat := #[0]
-  if b.size ≥ 1 <<< 16 then
+  if hi ≥ 1 <<< 16 then
     for k in [1:jobs] do
-      let p := FastJson.findByte b b.size (b.size * k / jobs) 10 + 1
-      if p > starts.back! && p ≤ b.size then starts := starts.push p
-  starts := starts.push (b.size + 1)
+      let p := FastJson.findByte b b.size (hi * k / jobs) 10 + 1
+      if p > starts.back! && p < hi then starts := starts.push p
+  starts := starts.push hi
   let rs := (Array.range (starts.size - 1)).map fun k => (starts[k]!, starts[k + 1]!)
   let parts := Par.mapRanges jobs rs fun lo hi => parseJsonlRange b lo hi
   let mut docs := Array.mkEmpty (parts.foldl (· + ·.1.size) 0)
@@ -115,9 +117,37 @@ def parseJsonlBytes (b : ByteArray) (jobs : Nat := 1) : Array Doc × Array Strin
   let mut base := 0
   for (ds, es, n) in parts do
     docs := docs ++ ds
-    for (l, err) in es do errs := errs.push s!"第 {base + l} 行：{err}"
+    for (l, err) in es do errs := errs.push (base + l, err)
     base := base + n
-  return (docs, errs)
+  return (docs, errs, base)
+
+/-- 讀 JSONL 內容（位元組）。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。
+`jobs` 是平行解析的段數（0 表示用全部核心）；結果和依序解析一樣。 -/
+def parseJsonlBytes (b : ByteArray) (jobs : Nat := 1) : Array Doc × Array String :=
+  let (docs, errs, _) := parseJsonlBlock b (b.size + 1) jobs
+  (docs, errs.map fun (l, err) => s!"第 {l} 行：{err}")
+
+/-- 一塊一塊讀 JSONL 檔，每塊大約 `blockSize` 位元組、在換行處切開，免得整個檔案留在記憶體。
+`f` 收到這塊的位元組和「行開頭的上界」（意思同 `parseJsonlBlock` 的 `hi`）。 -/
+partial def foldJsonlBlocks {σ : Type} (path : System.FilePath) (init : σ)
+    (f : σ → ByteArray → Nat → IO σ) (blockSize : Nat := 32 <<< 20) : IO σ := do
+  let h ← IO.FS.Handle.mk path .read
+  let rec go (carry : ByteArray) (acc : σ) : IO σ := do
+    let data ← h.read blockSize.toUSize
+    if data.isEmpty then
+      -- 檔尾：剩下的都處理，最後一行（可能是空的）也算
+      f acc carry (carry.size + 1)
+    else
+      let b := carry ++ data
+      -- 找這塊最後一個換行
+      let mut i := b.size
+      while i > carry.size && b[i - 1]! != 10 do i := i - 1
+      -- 留下來的部分沒有換行，所以新讀的資料裡也沒有換行時，整塊接著讀
+      if i == carry.size then go b acc
+      else
+        let acc ← f acc b i
+        go (b.extract i b.size) acc
+  go .empty init
 
 /-- 讀 JSONL 內容。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。 -/
 def parseJsonl (content : String) : Array Doc × Array String :=

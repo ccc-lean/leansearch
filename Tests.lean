@@ -183,6 +183,71 @@ def testPar : TestM Unit := do
   checkEq "summary exact" (BodyMode.summary.apply { id := "x", body := exact }).body exact
   checkEq "summary empty" (BodyMode.summary.apply { id := "x", body := "" }).body ""
 
+/-- 兩個目錄裡的檔案（含子目錄）逐位元組相同。 -/
+partial def sameTree (a b : System.FilePath) : IO Bool := do
+  let names (d : System.FilePath) := do
+    return ((← d.readDir).map (·.fileName)).qsort (· < ·)
+  let na ← names a
+  if na != (← names b) then return false
+  for n in na do
+    if ← (a / n).isDir then
+      unless ← sameTree (a / n) (b / n) do return false
+    else if (← IO.FS.readBinFile (a / n)) != (← IO.FS.readBinFile (b / n)) then
+      return false
+  return true
+
+def testStream : TestM Unit := do
+  -- 編好的 postings 一筆一筆接、或兩段接起來，都和一次編碼一樣
+  let ps : Array Posting := #[⟨3, 0, 0, 2⟩, ⟨7, 1, 0, 0⟩, ⟨8, 0, 2, 5⟩, ⟨200, 0, 0, 1⟩, ⟨100000, 3, 1, 4⟩]
+  let push (b : TermBuf) (p : Posting) := b.push p.doc p.counts
+  let whole := ps.foldl push {}
+  checkEq "termbuf push" whole.bytes.toList (encodePostings ps).toList
+  checkEq "termbuf df" whole.df ps.size
+  for k in [0:ps.size + 1] do
+    let a := (ps.extract 0 k).foldl push {}
+    let b := (ps.extract k ps.size).foldl push {}
+    checkEq s!"termbuf append {k}" (a.append b).bytes.toList whole.bytes.toList
+  -- 小塊讀檔：文件、錯誤行號和一次讀完一樣
+  let base ← IO.FS.createTempDir
+  let mut lines : Array String := #[]
+  for i in [0:600] do
+    if i % 97 == 5 then lines := lines.push "{broken"
+    else if i % 51 == 7 then lines := lines.push ""
+    else
+      -- 有重複的 id（後面的為準）
+      let id := if i % 10 == 3 then s!"d{i - 1}" else s!"d{i}"
+      let tags := if i % 3 == 0 then "\"tags\":[\"lean\"]," else ""
+      lines := lines.push s!"\{\"id\":\"{id}\",{tags}\"title\":\"文件 {i} 標題\",\"body\":\"{"".pushn 'x' (i % 40)} 內文 證明 定理 {i % 17}\"}"
+  let content := "\n".intercalate lines.toList ++ "\n{tail"
+  let f1 := base / "a.jsonl"
+  IO.FS.writeFile f1 content
+  let f2 := base / "b.jsonl"
+  IO.FS.writeFile f2 "{\"id\":\"d1\",\"title\":\"換掉 d1\"}\n{\"id\":\"z\",\"title\":\"最後\"}"
+  let (want, wantErrs) := parseJsonlBytes content.toUTF8
+  for bs in [1, 7, 100, 4096, 1 <<< 20] do
+    let (docs, errs, _) ← foldJsonlBlocks f1 (#[], #[], 0) (blockSize := bs)
+      fun (ds, es, n) b hi => do
+        let (d, e, k) := parseJsonlBlock b hi 3
+        return (ds ++ d, es ++ e.map (fun (l, m) => s!"第 {n + l} 行：{m}"), n + k)
+    checkEq s!"blocks docs {bs}" (docs.map (·.id)) (want.map (·.id))
+    checkEq s!"blocks errs {bs}" errs wantErrs
+  -- 串流建索引和先載入再建的索引逐位元組相同（去重、過濾、內文模式、多核心）
+  let all := (← readJsonl f1).1 ++ (← readJsonl f2).1
+  let accept (d : Doc) := d.tags.contains "lean" || d.id == "z"
+  for (body, jobs, bs, flt) in [(BodyMode.full, 1, 1 <<< 20, false), (.summary, 4, 300, false),
+      (.none, 3, 1000, true), (.full, 2, 64, true)] do
+    let scan ← scanJsonl #[f1.toString, f2.toString] (if flt then accept else fun _ => true) jobs bs
+    let docs := (dedupById all).filter fun d => !flt || accept d
+    checkEq s!"scan kept {flt}" scan.kept docs.size
+    checkEq s!"scan unique" scan.unique (dedupById all).size
+    let a := base / s!"mem-{jobs}"
+    let b := base / s!"stream-{jobs}"
+    let _ ← createIndex (Index.build docs) a (some 3) (some 50) body
+    let _ ← createIndexWith b (writeSegmentStream #[f1.toString, f2.toString] scan.keep · (some 3) (some 50)
+      body jobs bs)
+    check s!"stream = mem {jobs} {bs}" (← sameTree a b)
+  IO.FS.removeDirAll base
+
 def testFmt : TestM Unit := do
   checkEq "fmt" (fmtScore 1.23456) "1.235"
   checkEq "fmt pad" (fmtScore 2.05) "2.050"
@@ -1123,6 +1188,6 @@ def testServer : TestM Unit := do
   check "socket bad" (out.startsWith "HTTP/1.1 400") out
 
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
+  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

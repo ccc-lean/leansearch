@@ -141,10 +141,6 @@ def docsDirSize (dir : System.FilePath) : IO Nat := do
       total := total + (← dirSize (e.path / "docs"))
   return total
 
-/-- 建好的索引留到程式結束才放掉：上千萬筆 postings 一筆一筆釋放要好幾秒，
-程式結束時作業系統一次收回就好。 -/
-initialize keepUntilExit : IO.Ref (Array Index) ← IO.mkRef #[]
-
 def cmdIndex (a : Args) : IO UInt32 := do
   let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定索引目錄"; return 2
   if a.pos.isEmpty then IO.eprintln "請給 JSONL 文件檔"; return 2
@@ -157,20 +153,21 @@ def cmdIndex (a : Args) : IO UInt32 := do
       | none => IO.eprintln s!"--body 要是 full、summary 或 none，收到 {s}"; return 2
   let jobs ← IO.ofExcept a.jobs
   let t0 ← IO.monoMsNow
-  let mut docs ← loadDocs a.pos jobs
-  if let some fp := a.opts["--filter"]? then
-    let f ← loadFilter fp
-    let before := docs.size
-    docs := docs.filter f.accepts
-    IO.println s!"過濾：{before} 份中收 {docs.size} 份"
-  let ix := Index.build docs jobs
-  keepUntilExit.modify (·.push ix)
+  -- 串流建索引：第一遍決定收哪些文件，第二遍一塊一塊寫，不把全部文件留在記憶體
+  let filter ← match a.opts["--filter"]? with
+    | some fp => pure (some (← loadFilter fp))
+    | none => pure none
+  let accept : Doc → Bool := fun d => (filter.map (·.accepts d)).getD true
+  let scan ← scanJsonl a.pos accept jobs
+  if filter.isSome then
+    IO.println s!"過濾：{scan.unique} 份中收 {scan.kept} 份"
+  let write := (writeSegmentStream a.pos scan.keep · shards chunk body jobs)
   let dir := System.FilePath.mk out
   if a.has "--add" then
     let deletes ← match a.opts["--delete-file"]? with
       | some f => readIdList f
       | none => pure #[]
-    let info? ← addSegment ix dir deletes shards chunk body jobs
+    let info? ← addSegmentWith dir scan.kept write deletes
     let t1 ← IO.monoMsNow
     let mi ← MultiIndex.openDir dir
     match info? with
@@ -180,7 +177,7 @@ def cmdIndex (a : Args) : IO UInt32 := do
     IO.println s!"索引現在有 {mi.numDocs} 份有效文件、{mi.segs.size} 個分段（{mi.numDead} 份舊版本或已刪除）"
     if mi.segs.size ≥ 8 then IO.println "分段多了，可以用 leansearch compact 合併"
   else
-    let info ← createIndex ix dir shards chunk body jobs
+    let info ← createIndexWith dir write
     let t1 ← IO.monoMsNow
     let size ← dirSize dir
     let docsSize ← docsDirSize dir

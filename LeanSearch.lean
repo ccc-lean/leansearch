@@ -13,11 +13,12 @@ import LeanSearch.Robots
 import LeanSearch.Filter
 import LeanSearch.Crawler
 import LeanSearch.Segments
+import LeanSearch.Build
 import LeanSearch.Refresh
 import LeanSearch.GitHub
 import LeanSearch.Query
 import LeanSearch.Server
 
 namespace LeanSearch
-def version : String := "1.3.0"
+def version : String := "1.4.0"
 end LeanSearch

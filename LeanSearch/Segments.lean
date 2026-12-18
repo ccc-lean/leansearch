@@ -99,33 +99,43 @@ def clearIndexDir (dir : FilePath) : IO Unit := do
   else if !(← dir.readDir).isEmpty then
     throw <| IO.userError s!"{dir} 不是空目錄，也不是 leansearch 索引，不寫入"
 
-/-- 建一個全新的索引（一個分段），舊的索引整個換掉。 -/
-def createIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
-    (body : BodyMode := .full) (jobs : Nat := 1) : IO StoreInfo := do
+/-- 建一個全新的索引（一個分段），舊的索引整個換掉。`write` 把分段寫到給它的目錄。 -/
+def createIndexWith (dir : FilePath) (write : FilePath → IO StoreInfo) : IO StoreInfo := do
   clearIndexDir dir
   let name := segName 1
-  let info ← writeIndex ix (dir / name) shards chunk body jobs
+  let info ← write (dir / name)
   writeManifest dir { segments := #[{ name }], next := 2 }
+  return info
+
+/-- 建一個全新的索引（一個分段），舊的索引整個換掉。 -/
+def createIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
+    (body : BodyMode := .full) (jobs : Nat := 1) : IO StoreInfo :=
+  createIndexWith dir (writeIndex ix · shards chunk body jobs)
+
+/-- 加一個分段：新文件（`numDocs` 份，由 `write` 寫到給它的目錄）蓋掉舊的同 id 文件，
+`deletes` 刪掉舊文件。目錄還不是索引時就建新的。回傳新分段的資訊（只刪不加時是 `none`）。 -/
+def addSegmentWith (dir : FilePath) (numDocs : Nat) (write : FilePath → IO StoreInfo)
+    (deletes : Array String := #[]) : IO (Option StoreInfo) := do
+  unless ← isIndexDir dir do
+    if !deletes.isEmpty && numDocs == 0 then
+      throw <| IO.userError s!"{dir} 還不是索引，沒有東西可以刪"
+    return some (← createIndexWith dir write)
+  let m ← readManifest dir
+  let mut entry : SegEntry := { name := "", deletes }
+  let mut info := none
+  if numDocs > 0 then
+    let name := segName m.next
+    info := some (← write (dir / name))
+    entry := { entry with name }
+  writeManifest dir { segments := m.segments.push entry, next := m.next + 1 }
   return info
 
 /-- 加一個分段：`ix` 裡的文件蓋掉舊的同 id 文件，`deletes` 刪掉舊文件。
 目錄還不是索引時就建新的。回傳新分段的資訊（只刪不加時是 `none`）。 -/
 def addSegment (ix : Index) (dir : FilePath) (deletes : Array String := #[])
     (shards : Option Nat := none) (chunk : Option Nat := none) (body : BodyMode := .full)
-    (jobs : Nat := 1) : IO (Option StoreInfo) := do
-  unless ← isIndexDir dir do
-    if !deletes.isEmpty && ix.numDocs == 0 then
-      throw <| IO.userError s!"{dir} 還不是索引，沒有東西可以刪"
-    return some (← createIndex ix dir shards chunk body jobs)
-  let m ← readManifest dir
-  let mut entry : SegEntry := { name := "", deletes }
-  let mut info := none
-  if ix.numDocs > 0 then
-    let name := segName m.next
-    info := some (← writeIndex ix (dir / name) shards chunk body jobs)
-    entry := { entry with name }
-  writeManifest dir { segments := m.segments.push entry, next := m.next + 1 }
-  return info
+    (jobs : Nat := 1) : IO (Option StoreInfo) :=
+  addSegmentWith dir ix.numDocs (writeIndex ix · shards chunk body jobs) deletes
 
 /-- 開啟的一個分段。 -/
 structure Seg where
@@ -280,18 +290,22 @@ def compactIndex (dir : FilePath) (shards : Option Nat := none) (jobs : Nat := 1
         ids := ids.push d.id
         lens := lens.push s.disk.docLen[i]!
   w.finish
-  -- postings
-  let mut post : Std.HashMap String (Array Posting) := {}
+  -- postings：一次只解開一個分片，重新編號後直接編碼接上，不留整批 posting 物件
+  let mut post : PostingsBuilder := {}
   for s in mi.segs, k in [0:mi.segs.size] do
     let nn := newNum[k]!
     for sh in [0:s.disk.info.shards] do
       let terms ← IO.ofExcept (decodeShard (← IO.FS.readBinFile (shardPath s.disk.dir sh)))
       for (t, ps) in terms do
-        let mapped := ps.filterMap fun p => (nn[p.doc]?.join).map fun d => { p with doc := d }
-        if !mapped.isEmpty then
-          post := post.alter t fun old => some ((old.getD #[]) ++ mapped)
+        let mut b : TermBuf := {}
+        for p in ps do
+          if let some d := nn[p.doc]?.join then b := b.push d p.counts
+        if b.df > 0 then
+          post := post.alter t fun
+            | some a => some (a.append b)
+            | none => some b
   let shards := (shards.getD (defaultShards post.size)).max 1
-  let info ← writeSegmentRest out post lens ids shards chunk body jobs
+  let info ← writeSegmentWith out post (fun b => (b.df, b.bytes)) lens ids shards chunk body jobs
   -- 先換 index.json，再刪舊分段
   writeManifest dir { segments := #[{ name }], next := mi.manifest.next + 1 }
   for e in mi.manifest.segments do

@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import LeanSearch.Index
 import LeanSearch.Binary
+import LeanSearch.Par
 
 /-!
 # 磁碟索引
@@ -254,17 +255,93 @@ def decodePostings (bs : ByteArray) (df : Nat) : Option (Array Posting) := do
     out := out.push ⟨prev, t, g, b⟩
   return out
 
-/-- 把一個分片內的詞（已排序）編成位元組。 -/
-def encodeShard (terms : Array (String × Array Posting)) : ByteArray := Id.run do
+/-- 把一個分片內的詞（已排序）編成位元組；每個詞給 df 和編碼好的 postings。 -/
+def encodeShardBlocks (terms : Array (String × Nat × ByteArray)) : ByteArray := Id.run do
   let mut b := ByteArray.empty.pushMagic "LST1"
   b := b.pushVarint terms.size
-  for (t, ps) in terms do
-    let block := encodePostings ps
+  for (t, df, block) in terms do
     b := b.pushStr t
-    b := b.pushVarint ps.size
+    b := b.pushVarint df
     b := b.pushVarint block.size
     b := b ++ block
   return b
+
+/-- 把一個分片內的詞（已排序）編成位元組。 -/
+def encodeShard (terms : Array (String × Array Posting)) : ByteArray :=
+  encodeShardBlocks (terms.map fun (t, ps) => (t, ps.size, encodePostings ps))
+
+/-- 一個詞編碼好的 postings（格式同 `encodePostings`）。建索引時直接存成位元組，
+一筆只要兩三個位元組，不必每筆配置一個物件。 -/
+structure TermBuf where
+  bytes : ByteArray := .empty
+  df : Nat := 0
+  /-- 最後一筆的文件編號（下一筆從這裡算差值）。 -/
+  last : Nat := 0
+  deriving Inhabited
+
+/-- 加一筆；文件編號要比之前的都大。 -/
+@[inline] def TermBuf.push (b : TermBuf) (doc : Nat) (c : FieldCounts) : TermBuf :=
+  -- 先拆開 b，位元組陣列只剩一個參照，才會就地加在後面（不然每加一筆就整個複製）
+  let ⟨bytes, df, last⟩ := b
+  let other := c.title != 0 || c.tags != 0
+  let bs := (bytes.pushVarint ((doc - last) * 2 + (if other then 1 else 0))).pushVarint c.body
+  let bs := if other then (bs.pushVarint c.title).pushVarint c.tags else bs
+  { bytes := bs, df := df + 1, last := doc }
+
+/-- 接上另一段（文件編號都比 `a` 的大）。`b` 的第一筆是絕對編號，改成相對 `a` 的最後一筆，其餘照抄。 -/
+def TermBuf.append (a b : TermBuf) : TermBuf := Id.run do
+  if b.df == 0 then return a
+  if a.df == 0 then return b
+  let some (v, r) := Reader.varint { data := b.bytes } | return a
+  let ⟨bytes, df, last⟩ := a
+  let bs := bytes.pushVarint ((v / 2 - last) * 2 + v % 2)
+  let bs := b.bytes.copySlice r.pos bs bs.size (b.bytes.size - r.pos)
+  return { bytes := bs, df := df + b.df, last := b.last }
+
+/-- 詞 → 編碼好的 postings。 -/
+abbrev PostingsBuilder := Std.HashMap String TermBuf
+
+/-- 加入一份文件的詞頻。 -/
+def PostingsBuilder.addDoc (pb : PostingsBuilder) (doc : Nat) (tf : Std.HashMap String FieldCounts) :
+    PostingsBuilder := Id.run do
+  let mut pb := pb
+  for (t, c) in tf do
+    pb := pb.alter t fun
+      | some b => some (b.push doc c)
+      | none => some (TermBuf.push {} doc c)
+  return pb
+
+/-- 接上另一個 builder（文件編號都比較大）。 -/
+def PostingsBuilder.merge (pb other : PostingsBuilder) : PostingsBuilder := Id.run do
+  let mut pb := pb
+  for (t, b) in other do
+    pb := pb.alter t fun
+      | some a => some (a.append b)
+      | none => some b
+  return pb
+
+/-- 依詞的雜湊分成幾份的 `PostingsBuilder`，好讓合併分給多個核心做。 -/
+abbrev PartedBuilder := Array PostingsBuilder
+
+/-- 詞 `t` 放在 `parts` 份裡的哪一份。 -/
+@[inline] def partOf (t : String) (parts : Nat) : Nat :=
+  (hash t).toNat % parts.max 1
+
+def PartedBuilder.empty (parts : Nat) : PartedBuilder :=
+  Array.replicate (parts.max 1) {}
+
+def PartedBuilder.addDoc (pbs : PartedBuilder) (doc : Nat) (tf : Std.HashMap String FieldCounts) :
+    PartedBuilder := Id.run do
+  let mut pbs := pbs
+  for (t, c) in tf do
+    pbs := pbs.modify (partOf t pbs.size) fun pb => pb.alter t fun
+      | some b => some (b.push doc c)
+      | none => some (TermBuf.push {} doc c)
+  return pbs
+
+/-- 把幾份合成一個 `PostingsBuilder`（各份的詞不重複）。 -/
+def PartedBuilder.toBuilder (pbs : PartedBuilder) : PostingsBuilder :=
+  pbs.foldl (fun acc pb => pb.fold (fun acc t b => acc.insert t b) acc) {}
 
 /-- 在分片裡找一個詞的 postings；找不到時回傳空陣列。 -/
 def lookupShard (data : ByteArray) (term : String) : Except String (Array Posting) := do
@@ -350,14 +427,15 @@ def decodeShard (data : ByteArray) : Except String (Array (String × Array Posti
     r := r4
   return out
 
-/-- 寫分段的其餘部分（文件塊以外）：docs.bin、ids.txt、詞典分片，最後寫 meta.json。 -/
-def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Posting))
+/-- 寫分段的其餘部分（文件塊以外）：docs.bin、ids.txt、詞典分片，最後寫 meta.json。`enc` 把一個詞的 postings 變成 df 和編碼好的位元組。 -/
+def writeSegmentWith {α : Type} (dir : FilePath) (postings : Std.HashMap String α)
+    (enc : α → Nat × ByteArray)
     (docLen : Array FieldCounts) (ids : Array String) (shards chunk : Nat) (body : BodyMode)
     (jobs : Nat := 1) : IO StoreInfo := do
   IO.FS.createDirAll (dir / "terms")
   IO.FS.writeBinFile (dir / "docs.bin") (encodeDocLens docLen)
   IO.FS.writeFile (dir / "ids.txt") (idsText ids)
-  let mut buckets : Array (Array (String × Array Posting)) := Array.replicate shards #[]
+  let mut buckets : Array (Array (String × α)) := Array.replicate shards #[]
   for (t, ps) in postings do
     let s := shardOf t shards
     buckets := buckets.modify s (·.push (t, ps))
@@ -368,7 +446,7 @@ def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Post
   while lo < shards do
     let hi := min shards (lo + per)
     let encoded := Par.map jobs (buckets.extract lo hi) fun bk =>
-      encodeShard (bk.qsort (fun a b => a.1 < b.1))
+      encodeShardBlocks ((bk.qsort (fun a b => a.1 < b.1)).map fun (t, x) => let (df, bs) := enc x; (t, df, bs))
     for e in encoded, s in [lo:hi] do
       IO.FS.writeBinFile (shardPath dir s) e
     lo := hi
@@ -383,12 +461,14 @@ def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Post
   IO.FS.writeFile (dir / "meta.json") (info.toJson.pretty ++ "\n")
   return info
 
-/-- 把記憶體內的索引寫到目錄 `dir`。目錄裡若已有舊索引（有 meta.json）會整個換掉；
+def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Posting))
+    (docLen : Array FieldCounts) (ids : Array String) (shards chunk : Nat) (body : BodyMode)
+    (jobs : Nat := 1) : IO StoreInfo :=
+  writeSegmentWith dir postings (fun ps => (ps.size, encodePostings ps)) docLen ids shards chunk body jobs
+
+/-- 準備寫分段的目錄：裡面若已有舊索引（有 meta.json）就清掉；
 若目錄非空又不是索引，就拒絕寫入，避免蓋掉別的檔案。 -/
-def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
-    (body : BodyMode := .full) (jobs : Nat := 1) : IO StoreInfo := do
-  let shards := (shards.getD (defaultShards ix.postings.size)).max 1
-  let chunk := (chunk.getD body.defaultChunk).max 1
+def prepareSegmentDir (dir : FilePath) : IO Unit := do
   if ← dir.pathExists then
     if ← (dir / "meta.json").pathExists then
       for sub in ["terms", "docs", "body"] do
@@ -400,6 +480,14 @@ def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chun
       throw <| IO.userError s!"{dir} 不是空目錄，也不是 leansearch 索引，不寫入"
   IO.FS.createDirAll (dir / "terms")
   IO.FS.createDirAll (dir / "docs")
+
+/-- 把記憶體內的索引寫到目錄 `dir`。目錄裡若已有舊索引（有 meta.json）會整個換掉；
+若目錄非空又不是索引，就拒絕寫入，避免蓋掉別的檔案。 -/
+def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
+    (body : BodyMode := .full) (jobs : Nat := 1) : IO StoreInfo := do
+  let shards := (shards.getD (defaultShards ix.postings.size)).max 1
+  let chunk := (chunk.getD body.defaultChunk).max 1
+  prepareSegmentDir dir
   -- 文件原文
   let w ← (← DocWriter.new dir chunk body).addAll body ix.docs jobs
   w.finish

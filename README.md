@@ -212,22 +212,22 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 leansearch bench -i idx -r 3
 ```
 
-實測（2026-12-18，v1.3，雲端 Linux 容器，4 核心；查詢是單執行緒）。真實資料是 1,260 個至少 10 顆星的 Lean repo，
+實測（2026-12-18，v1.4，雲端 Linux 容器，4 核心；查詢是單執行緒）。真實資料是 1,260 個至少 10 顆星的 Lean repo，
 大量資料是把它複製 30 份、改掉 id 的 37,800 份文件（約等於 GitHub 上所有主要語言是 Lean 的 repo 數）：
 
 | 資料 | `--body` | 索引大小 | 建索引 | 建索引記憶體 | 查詢平均 | 中位數 | p95 |
 |---|---|---|---|---|---|---|---|
 | 1,260 repo | `full` | 15 MB | 0.75 秒 | 210 MB | 14 ms | 13 ms | 49 ms |
-| 37,800 份 | `full` | 392 MB | 10.6 秒 | 1.6 GB | 38 ms | 25 ms | 268 ms |
-| 37,800 份 | `summary` | 69 MB | 10.0 秒 | 1.6 GB | 30 ms | 14 ms | 262 ms |
-| 37,800 份 | `none` | 57 MB | 10.3 秒 | 1.6 GB | 29 ms | 13 ms | 258 ms |
+| 37,800 份 | `full` | 392 MB | 12.2 秒 | 470 MB | 38 ms | 25 ms | 268 ms |
+| 37,800 份 | `summary` | 69 MB | 10.7 秒 | 450 MB | 30 ms | 14 ms | 262 ms |
+| 37,800 份 | `none` | 57 MB | 11.2 秒 | 460 MB | 29 ms | 13 ms | 258 ms |
 
-- 建索引預設用全部核心，`--jobs N` 可以指定執行緒數；`--jobs 1` 時 37,800 份 `summary` 約 24 秒、1.4 GB。
+- 建索引預設用全部核心，`--jobs N` 可以指定執行緒數；`--jobs 1` 時 37,800 份 `summary` 約 25 秒、310 MB。
 - 查詢時的記憶體約 80–120 MB，不隨資料量成比例增加（索引留在磁碟上，只讀用到的分片和文件塊）。
 - 最慢的是只有條件沒有詞的查詢（例如 `lean:4 'stars:>=100'`），要看過每一份文件的 meta，37,800 份約 0.25 秒；
   內文另外存，所以這種查詢不會讀到內文。
-- 建索引時整批文件都在記憶體裡。記憶體不夠時分批 `--add`（每批 9,450 份約 580 MB、3 秒），
-  需要時再 `compact`（37,800 份約 1.0 GB、5.5 秒）。
+- 建索引時一塊一塊讀 JSONL，不把整批文件留在記憶體；postings 直接存成編碼好的位元組。
+  也可以分批 `--add`（每批 9,450 份約 350 MB、4 秒），之後再 `compact`（37,800 份約 230 MB、4.4 秒）。
 
 索引格式見 `doc/format.md`。
 
@@ -250,6 +250,8 @@ leansearch bench -i idx -r 3
 | `LeanSearch/Filter.lean` | 內容過濾條件 |
 | `LeanSearch/GitHub.lean` | GitHub 轉接器：搜尋 API、切日期範圍、README、Lean 版本 |
 | `LeanSearch/Segments.lean` | 分段索引：新增分段、刪除、跨分段搜尋、合併 |
+| `LeanSearch/Par.lean` | 平行處理：把工作切段分給多個核心（`Task`） |
+| `LeanSearch/Build.lean` | 串流建索引：分塊讀 JSONL、背景合併 postings |
 | `LeanSearch/Refresh.lean` | 用條件請求重新檢查爬過的頁面 |
 | `LeanSearch/Query.lean` | 查詢語法、條件過濾、片語與詞距加分、meta 加權 |
 | `LeanSearch/Server.lean` | HTTP 伺服器（libuv TCP）、`/search` `/doc` `/export` `/stats`、匯出格式 |
