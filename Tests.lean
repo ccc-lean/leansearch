@@ -31,6 +31,26 @@ def testTokenize : TestM Unit := do
   checkEq "empty" (tokenize "  ,,  ") #[]
   checkEq "too long dropped" (tokenize (String.ofList (List.replicate 100 'a'))) #[]
   checkEq "unique" (uniqueTokens "a b a c b") #["a", "b", "c"]
+  -- v1.1 掃描器的邊界
+  checkEq "fullwidth mixed" (tokenize "Ｘｙｚ：ok ＡＢ測試") #["xyz", "ok", "ab", "測", "試", "測試"]
+  checkEq "non-ascii word" (tokenize "Café naïve") #["café", "naïve"]
+  checkEq "emoji splits" (tokenize "🎉ok🎉") #["🎉ok🎉"]
+  checkEq "nul splits" (tokenize "a\u0000b") #["a", "b"]
+  checkEq "cjk runs" (tokenize "中文 English 混合") #["中", "文", "中文", "english", "混", "合", "混合"]
+  checkEq "kana hangul" (tokenize "テスト 한국") #["テ", "ス", "ト", "テス", "スト", "한", "국", "한국"]
+  checkEq "word 64 kept" (tokenize (String.ofList (List.replicate 64 'b'))).size 1
+  checkEq "word 65 dropped" (tokenize (String.ofList (List.replicate 65 'b'))).size 0
+  checkEq "units" (wordUnits "Lean 4 定理 Nat.add") #["lean", "4", "定", "理", "nat", "add"]
+  checkEq "units limit" (wordUnits "a b c d" 2) #["a", "b"]
+  -- scanUnits 的位置和 wordUnits 一致
+  for text in ["Lean 4 定理 proof LEAN lean", "ＬＥＡＮ lean Ｌｅａｎ", "x 定 y 定理"] do
+    let units := wordUnits text
+    let targets := #["lean", "定", "proof"]
+    let want := (units.zipIdx.filterMap fun (u, i) => targets.idxOf? u |>.map (i, ·))
+    let (hits, seen) := scanUnits text targets
+    checkEq s!"scan hits {text}" hits want
+    checkEq s!"scan seen {text}" seen units.size
+  checkEq "scan limit" (scanUnits "lean a lean b lean" #["lean"] 3) (#[(0, 0), (2, 0)], 3)
 
 def testDoc : TestM Unit := do
   let (docs, errs) := parseJsonl "# comment\n{\"id\":\"1\",\"title\":\"T\",\"tags\":[\"x\"],\"meta\":{\"stars\":3}}\n\n{\"url\":\"http://u\"}\nnot json\n{\"title\":\"no id\"}\n"
@@ -863,6 +883,13 @@ def testQuery : TestM Unit := do
   check "seq no" !(containsSeq #["a", "b", "c"] #["c", "b"])
   checkEq "span" (minSpan #["x", "a", "y", "y", "b", "a", "b"] #[Std.HashSet.ofList ["a"], Std.HashSet.ofList ["b"]]) (some 2)
   checkEq "span none" (minSpan #["a"] #[Std.HashSet.ofList ["a"], Std.HashSet.ofList ["b"]]) none
+  let hs := #[(1, 0), (2, 1), (5, 0), (7, 1), (8, 2)]
+  let at_ := Std.HashMap.ofList hs.toList
+  check "seqAt yes" (hasSeqAt hs at_ #[1, 2])
+  check "seqAt pair" (hasSeqAt hs at_ #[0, 1])
+  check "seqAt no" !(hasSeqAt hs at_ #[1, 0])
+  check "seqAt empty" (hasSeqAt hs at_ #[])
+  checkEq "spanHits" (minSpanHits 2 #[(0, 0), (3, 1), (4, 0)]) (some 2)
   check "site exact" (siteMatches "example.org" "https://example.org/d")
   check "site sub" (siteMatches "example.org" "https://sub.docs.example.org/e")
   check "site no" !(siteMatches "ample.org" "https://example.org/d")

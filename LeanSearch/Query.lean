@@ -242,20 +242,16 @@ def containsSeq (hay needle : Array String) : Bool := Id.run do
     if ok then return true
   return false
 
-/-- 包含每一組至少一個字的最短區間長度（字數）。找不到時回傳 none。 -/
-def minSpan (units : Array String) (groups : Array (Std.HashSet String)) : Option Nat := Id.run do
-  let k := groups.size
+/-- `ids` 是否從某個位置起連續出現。`at` 是位置到字編號的表（`UnitTable.scan` 的結果）。 -/
+def hasSeqAt (hits : Array (Nat × Nat)) (at_ : Std.HashMap Nat Nat) (ids : Array Nat) : Bool :=
+  match ids[0]? with
+  | none => true
+  | some first => hits.any fun (p, j) =>
+      j == first && (List.range ids.size).all fun t => at_[p + t]? == some ids[t]!
+
+/-- 包含每一組至少一個字的最短區間長度（字數）。`hits` 是依位置排列的 (位置, 組)。 -/
+def minSpanHits (k : Nat) (hits : Array (Nat × Nat)) : Option Nat := Id.run do
   if k == 0 then return none
-  -- 每個字屬於哪些組（查一次表就好）
-  let mut groupOf : Std.HashMap String (Array Nat) := {}
-  for g in groups, gi in [0:k] do
-    for u in g do groupOf := groupOf.alter u fun old => some ((old.getD #[]).push gi)
-  let hits : Array (Nat × Nat) := Id.run do
-    let mut out := #[]
-    for u in units, i in [0:units.size] do
-      if let some gs := groupOf[u]? then
-        for gi in gs do out := out.push (i, gi)
-    return out
   let mut count : Array Nat := Array.replicate k 0
   let mut covered := 0
   let mut best : Option Nat := none
@@ -272,6 +268,19 @@ def minSpan (units : Array String) (groups : Array (Std.HashSet String)) : Optio
       if count[g0]! == 0 then covered := covered - 1
       lo := lo + 1
   return best
+
+/-- 包含每一組至少一個字的最短區間長度（字數）。找不到時回傳 none。 -/
+def minSpan (units : Array String) (groups : Array (Std.HashSet String)) : Option Nat := Id.run do
+  let k := groups.size
+  if k == 0 then return none
+  let mut groupOf : Std.HashMap String (Array Nat) := {}
+  for g in groups, gi in [0:k] do
+    for u in g do groupOf := groupOf.alter u fun old => some ((old.getD #[]).push gi)
+  let mut hits := #[]
+  for u in units, i in [0:units.size] do
+    if let some gs := groupOf[u]? then
+      for gi in gs do hits := hits.push (i, gi)
+  return minSpanHits k hits
 
 /-! ## 搜尋 -/
 
@@ -396,6 +405,26 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
     (q.required.map fun g => Std.HashSet.ofArray ((wordUnits (" ".intercalate g.toList)).extract 0 1))
   let groups := groups.filter (!·.isEmpty)
   let needUnits := !q.phrases.isEmpty || !q.excludedPhrases.isEmpty || groups.size ≥ 2
+  -- 第二輪只找查詢用到的字的位置，不把整段內文切成字串
+  let (targetIdx, targets) := Id.run do
+    let mut idx : Std.HashMap String Nat := {}
+    let mut arr : Array String := #[]
+    for u in q.phrases.flatten ++ q.excludedPhrases.flatten ++ groups.flatMap (·.toArray) do
+      unless idx.contains u do
+        idx := idx.insert u arr.size
+        arr := arr.push u
+    return (idx, arr)
+  let table := UnitTable.ofArray targets
+  let toIds (ph : Array String) : Array Nat := ph.map fun u => targetIdx.getD u 0
+  let phraseIds := q.phrases.map toIds
+  let exclIds := q.excludedPhrases.map toIds
+  -- 每個字屬於哪些詞組（詞距用）
+  let groupsOf : Array (Array Nat) := Id.run do
+    let mut g : Array (Array Nat) := Array.replicate targets.size #[]
+    for grp in groups, gi in [0:groups.size] do
+      for u in grp do
+        if let some j := targetIdx[u]? then g := g.modify j (·.push gi)
+    return g
   let mut out : Array Result := #[]
   let mut i := 0
   while i < sorted.size && out.size < window do
@@ -410,16 +439,19 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
       if out.size ≥ window then break
       let desc := ((metaValue? doc "description").bind jsonText).getD ""
       let text := doc.title ++ " \u0000 " ++ (if doc.body.isEmpty then desc else doc.body)
-      let units := if needUnits then wordUnits text o.maxUnits else #[]
+      let (hits, seen) := if needUnits then table.scan text o.maxUnits else (#[], 0)
+      let at_ : Std.HashMap Nat Nat :=
+        if phraseIds.isEmpty && exclIds.isEmpty then {} else Std.HashMap.ofList hits.toList
       let mut mult := 1.0
-      if q.excludedPhrases.any (containsSeq units) then continue
-      if !q.phrases.isEmpty then
-        let found := q.phrases.all (containsSeq units)
+      if exclIds.any (hasSeqAt hits at_) then continue
+      if !phraseIds.isEmpty then
+        let found := phraseIds.all (hasSeqAt hits at_)
         -- 沒有內文時（--body none）或內文太長只看了前面時，無法確認片語：不排除，也不加分
-        if !found && !doc.body.isEmpty && units.size < o.maxUnits then continue
+        if !found && !doc.body.isEmpty && seen < o.maxUnits then continue
         if found then mult := mult * (1 + o.phraseBonus)
       if groups.size ≥ 2 then
-        if let some span := minSpan units groups then
+        let ghits := hits.flatMap fun (p, j) => groupsOf[j]!.map (p, ·)
+        if let some span := minSpanHits groups.size ghits then
           let k := groups.size.toFloat
           mult := mult * (1 + o.proximity * (k - 1) / (max (span.toFloat - 1) (k - 1)))
       let mut boost := 0.0
