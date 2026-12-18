@@ -1,6 +1,7 @@
 import Std.Data.HashMap
 import LeanSearch.Tokenize
 import LeanSearch.Doc
+import LeanSearch.Par
 
 /-!
 # 倒排索引與 BM25
@@ -36,25 +37,34 @@ def FieldCounts.add (a b : FieldCounts) : FieldCounts :=
 def FieldCounts.weighted (c : FieldCounts) (w : Weights) : Float :=
   w.title * c.title.toFloat + w.tags * c.tags.toFloat + w.body * c.body.toFloat
 
+/-- 一筆 posting：文件編號和這個詞在各欄位的次數。
+欄位直接放在 posting 裡（不另外包一個 `FieldCounts` 物件），
+每筆只要配置一個物件，建索引時省記憶體，用完釋放也快。 -/
 structure Posting where
   doc : Nat
-  counts : FieldCounts
+  title : Nat
+  tags : Nat
+  body : Nat
   deriving Inhabited, Repr, BEq
+
+@[inline] def Posting.ofCounts (doc : Nat) (c : FieldCounts) : Posting := ⟨doc, c.title, c.tags, c.body⟩
+
+@[inline] def Posting.counts (p : Posting) : FieldCounts := ⟨p.title, p.tags, p.body⟩
 
 /-- 一份文件分詞後的結果：每個詞在各欄位的次數，以及各欄位長度。 -/
 def analyze (d : Doc) : Std.HashMap String FieldCounts × FieldCounts := Id.run do
+  -- 舊值直接改（不先 getD 再複製），HashMap 和計數物件都只有一個參照時就地更新
   let mut tf : Std.HashMap String FieldCounts := {}
-  let mut len : FieldCounts := {}
-  for t in tokenize d.title do
-    tf := tf.alter t fun c => some { (c.getD {}) with title := (c.getD {}).title + 1 }
-    len := { len with title := len.title + 1 }
-  for t in tokenize (" ".intercalate d.tags.toList) do
-    tf := tf.alter t fun c => some { (c.getD {}) with tags := (c.getD {}).tags + 1 }
-    len := { len with tags := len.tags + 1 }
-  for t in tokenize d.body do
-    tf := tf.alter t fun c => some { (c.getD {}) with body := (c.getD {}).body + 1 }
-    len := { len with body := len.body + 1 }
-  return (tf, len)
+  let ts := tokenize d.title
+  for t in ts do
+    tf := tf.alter t fun | some c => some { c with title := c.title + 1 } | none => some ⟨1, 0, 0⟩
+  let gs := tokenize (" ".intercalate d.tags.toList)
+  for t in gs do
+    tf := tf.alter t fun | some c => some { c with tags := c.tags + 1 } | none => some ⟨0, 1, 0⟩
+  let bs := tokenize d.body
+  for t in bs do
+    tf := tf.alter t fun | some c => some { c with body := c.body + 1 } | none => some ⟨0, 0, 1⟩
+  return (tf, ⟨ts.size, gs.size, bs.size⟩)
 
 /-- 排名需要的整體統計。 -/
 structure CorpusStats where
@@ -119,13 +129,45 @@ def add (ix : Index) (d : Doc) : Index := Id.run do
   let (tf, len) := analyze d
   let mut postings := ix.postings
   for (t, c) in tf do
-    postings := postings.alter t fun ps => some ((ps.getD #[]).push { doc := docId, counts := c })
+    postings := postings.alter t fun ps => some ((ps.getD #[]).push (Posting.ofCounts docId c))
   return { ix with
     docs := ix.docs.push d, postings, docLen := ix.docLen.push len,
     stats := { numDocs := ix.stats.numDocs + 1, totalLen := ix.stats.totalLen.add len } }
 
-def build (docs : Array Doc) : Index :=
-  docs.foldl add {}
+/-- 把 `docs[lo:hi]` 分詞，postings 用全域的文件編號。 -/
+def analyzeRange (docs : Array Doc) (lo hi : Nat) :
+    Std.HashMap String (Array Posting) × Array FieldCounts := Id.run do
+  let mut postings : Std.HashMap String (Array Posting) := {}
+  let mut lens := Array.mkEmpty (hi - lo)
+  for i in [lo:hi] do
+    let (tf, len) := analyze docs[i]!
+    for (t, c) in tf do
+      postings := postings.alter t fun ps => some ((ps.getD #[]).push (Posting.ofCounts i c))
+    lens := lens.push len
+  return (postings, lens)
+
+/-- 建索引。`jobs` 是平行分詞的段數（0 表示用全部核心）。
+各段的 postings 依段的順序接起來，所以每個詞的 postings 仍依文件編號排好，
+結果和依序建的一樣。 -/
+def build (docs : Array Doc) (jobs : Nat := 1) : Index := Id.run do
+  let jobs := Par.resolve jobs
+  -- 文件少時不值得開執行緒
+  let parts := if docs.size < 64 then #[analyzeRange docs 0 docs.size]
+    else Par.mapChunks jobs docs.size (analyzeRange docs)
+  -- 轉成 List 再拆開，第一段的 postings 才不會被複製一份
+  let l := parts.toList
+  let docLen := l.foldl (fun acc p => acc ++ p.2) (Array.mkEmpty docs.size)
+  let (postings, rest) := match l with
+    | [] => (({} : Std.HashMap String (Array Posting)), [])
+    | (m0, _) :: r => (m0, r)
+  let mut postings := postings
+  for (m, _) in rest do
+    for (t, ps) in m do
+      postings := postings.alter t fun old => some (match old with
+        | some o => o ++ ps
+        | none => ps)
+  return { docs, postings, docLen,
+           stats := { numDocs := docs.size, totalLen := docLen.foldl FieldCounts.add {} } }
 
 /-- 用 BM25 搜尋，回傳分數最高的前 `limit` 筆。 -/
 def search (ix : Index) (query : String) (limit : Nat := 10) (w : Weights := {}) (p : Bm25 := {}) :

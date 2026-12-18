@@ -138,6 +138,51 @@ def testSnippet : TestM Unit := do
   check "snippet window" (sn.startsWith "…" && sn.endsWith "…" && (sn.splitOn "【target】").length == 2) sn
   checkEq "snippet empty" (snippet "" "x") ""
 
+def testPar : TestM Unit := do
+  checkEq "par ranges" (Par.ranges 10 3) #[(0, 3), (3, 6), (6, 10)]
+  checkEq "par ranges small" (Par.ranges 2 8) #[(0, 1), (1, 2)]
+  checkEq "par ranges empty" (Par.ranges 0 4) #[(0, 0)]
+  let xs := Array.range 1001
+  checkEq "par map" (Par.map 4 xs (· * 3)) (xs.map (· * 3))
+  checkEq "par map one" (Par.map 1 xs (· + 1)) (xs.map (· + 1))
+  checkEq "par mapChunks" ((Par.mapChunks 4 1001 fun lo hi => hi - lo).foldl (· + ·) 0) 1001
+  -- 平行解析 JSONL：結果、錯誤和行號都和依序解析一樣
+  let mut lines : Array String := #[]
+  for i in [0:3000] do
+    if i % 997 == 5 then lines := lines.push "{broken"
+    else if i % 501 == 7 then lines := lines.push "  "
+    else if i % 777 == 9 then lines := lines.push "# comment"
+    else lines := lines.push s!"\{\"id\":\"d{i}\",\"title\":\"文件 {i}\",\"body\":\"{"".pushn 'x' (i % 50)} 內文 {i}\"}"
+  let content := ("\n".intercalate lines.toList ++ "\n{tail").toUTF8
+  check "par jsonl big enough" (content.size ≥ 1 <<< 16)
+  let (d1, e1) := parseJsonlBytes content 1
+  let (d4, e4) := parseJsonlBytes content 4
+  let (d7, e7) := parseJsonlBytes content 7
+  checkEq "par jsonl docs" (d4.map (·.id)) (d1.map (·.id))
+  checkEq "par jsonl docs 7" (d7.map (·.id)) (d1.map (·.id))
+  checkEq "par jsonl errs" e4 e1
+  checkEq "par jsonl errs 7" e7 e1
+  checkEq "par jsonl err count" e1.size 5
+  check "par jsonl last line no" (e1.back?.any (·.startsWith "第 3001 行"))
+  checkEq "par jsonl empty" (parseJsonlBytes ByteArray.empty 4).1.size 0
+  -- 平行建索引：postings 和依序建的一樣
+  let ix1 := Index.build d1 1
+  let ix4 := Index.build d1 4
+  let sorted (ix : Index) := (ix.postings.toArray.qsort (fun a b => a.1 < b.1))
+  checkEq "par build terms" ix4.postings.size ix1.postings.size
+  check "par build postings" (sorted ix4 == sorted ix1)
+  checkEq "par build docLen" ix4.docLen ix1.docLen
+  check "par build stats" (ix4.stats.numDocs == ix1.stats.numDocs && ix4.stats.totalLen == ix1.stats.totalLen)
+  let seq := d1.foldl Index.add {}
+  check "par build = add" (sorted seq == sorted ix4 && seq.docLen == ix4.docLen)
+  -- 摘要模式只走前面的字
+  let long := String.ofList (List.replicate 299 '字') ++ "ab"
+  checkEq "summary cut" (BodyMode.summary.apply { id := "x", body := long }).body
+    (String.ofList ((long.toList).take summaryChars) ++ "…")
+  let exact := String.ofList (List.replicate summaryChars 'é')
+  checkEq "summary exact" (BodyMode.summary.apply { id := "x", body := exact }).body exact
+  checkEq "summary empty" (BodyMode.summary.apply { id := "x", body := "" }).body ""
+
 def testFmt : TestM Unit := do
   checkEq "fmt" (fmtScore 1.23456) "1.235"
   checkEq "fmt pad" (fmtScore 2.05) "2.050"
@@ -160,7 +205,7 @@ def testBinary : TestM Unit := do
   checkEq "str" ((rs.str).map (·.1)) (some "搜尋 lean")
   checkEq "str empty" ((rs.str >>= fun (_, r2) => r2.str).map (·.1)) (some "")
   checkEq "fnv1a" (fnv1a "a") 0xe40c292c
-  let ps : Array Posting := #[⟨0, ⟨0, 0, 1⟩⟩, ⟨5, ⟨2, 0, 3⟩⟩, ⟨6, ⟨0, 1, 0⟩⟩, ⟨1000, ⟨0, 0, 7⟩⟩]
+  let ps : Array Posting := #[⟨0, 0, 0, 1⟩, ⟨5, 2, 0, 3⟩, ⟨6, 0, 1, 0⟩, ⟨1000, 0, 0, 7⟩]
   checkEq "postings roundtrip" (decodePostings (encodePostings ps) ps.size) (some ps)
   let shard := encodeShard #[("alpha", #[ps[0]!]), ("beta", ps), ("gamma", #[ps[3]!])]
   checkEq "shard hit" (lookupShard shard "beta" |>.toOption) (some ps)
@@ -1078,6 +1123,6 @@ def testServer : TestM Unit := do
   check "socket bad" (out.startsWith "HTTP/1.1 400") out
 
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testFastJson; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
+  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

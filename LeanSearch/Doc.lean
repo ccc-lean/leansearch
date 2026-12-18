@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import LeanSearch.FastJson
+import LeanSearch.Par
 
 /-!
 # 文件
@@ -74,13 +75,14 @@ def Doc.parseBytes (b : ByteArray) (start stop : Nat) : Except String Doc :=
 
 @[inline] private def isAsciiWs (c : UInt8) : Bool := c == 32 || (9 ≤ c && c ≤ 13)
 
-/-- 讀 JSONL 內容（位元組）。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。 -/
-def parseJsonlBytes (b : ByteArray) : Array Doc × Array String := Id.run do
+/-- 解析從 `lo` 開始、在 `hi` 之前開頭的那些行（`lo` 要是某一行的開頭）。
+回傳文件、錯誤（段內行號，從 1 起算）和行數。 -/
+def parseJsonlRange (b : ByteArray) (lo hi : Nat) : Array Doc × Array (Nat × String) × Nat := Id.run do
   let mut docs := #[]
   let mut errs := #[]
   let mut lineNo := 0
-  let mut a := 0
-  while a ≤ b.size do
+  let mut a := lo
+  while a < hi do
     lineNo := lineNo + 1
     let e := FastJson.findByte b b.size a 10
     -- 去掉前後空白
@@ -91,15 +93,37 @@ def parseJsonlBytes (b : ByteArray) : Array Doc × Array String := Id.run do
     if s < t && b[s]! != 35 then
       match Doc.parseBytes b s t with
       | .ok d => docs := docs.push d
-      | .error err => errs := errs.push s!"第 {lineNo} 行：{err}"
+      | .error err => errs := errs.push (lineNo, err)
     a := e + 1
+  return (docs, errs, lineNo)
+
+/-- 讀 JSONL 內容（位元組）。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。
+`jobs` 是平行解析的段數（0 表示用全部核心）；結果和依序解析一樣。 -/
+def parseJsonlBytes (b : ByteArray) (jobs : Nat := 1) : Array Doc × Array String := Id.run do
+  let jobs := Par.resolve jobs
+  -- 每段從某一行的開頭起算；最後一段到 b.size + 1（檔尾那一行也算）
+  let mut starts : Array Nat := #[0]
+  if b.size ≥ 1 <<< 16 then
+    for k in [1:jobs] do
+      let p := FastJson.findByte b b.size (b.size * k / jobs) 10 + 1
+      if p > starts.back! && p ≤ b.size then starts := starts.push p
+  starts := starts.push (b.size + 1)
+  let rs := (Array.range (starts.size - 1)).map fun k => (starts[k]!, starts[k + 1]!)
+  let parts := Par.mapRanges jobs rs fun lo hi => parseJsonlRange b lo hi
+  let mut docs := Array.mkEmpty (parts.foldl (· + ·.1.size) 0)
+  let mut errs := #[]
+  let mut base := 0
+  for (ds, es, n) in parts do
+    docs := docs ++ ds
+    for (l, err) in es do errs := errs.push s!"第 {base + l} 行：{err}"
+    base := base + n
   return (docs, errs)
 
 /-- 讀 JSONL 內容。空行與 `#` 開頭的行略過。回傳文件和錯誤訊息（含行號）。 -/
 def parseJsonl (content : String) : Array Doc × Array String :=
   parseJsonlBytes content.toUTF8
 
-def readJsonl (path : System.FilePath) : IO (Array Doc × Array String) := do
-  return parseJsonlBytes (← IO.FS.readBinFile path)
+def readJsonl (path : System.FilePath) (jobs : Nat := 1) : IO (Array Doc × Array String) := do
+  return parseJsonlBytes (← IO.FS.readBinFile path) jobs
 
 end LeanSearch

@@ -4,14 +4,15 @@ open LeanSearch Lean
 
 def usage : String := "leansearch " ++ LeanSearch.version ++ "
 用法：
-  leansearch index <docs.jsonl…> -o <索引目錄> [--body full|summary|none] [--filter 條件.json] [--shards N] [--chunk N]
+  leansearch index <docs.jsonl…> -o <索引目錄> [--body full|summary|none] [--filter 條件.json] [--shards N] [--chunk N] [--jobs N]
                                               建立磁碟索引（同 id 以後面的為準）
                                               --body：內文存全文（預設）、只存開頭摘要、或不存
+                                              --jobs：用幾個執行緒（預設用全部核心）
   leansearch index <docs.jsonl…> -o <索引目錄> --add [--delete-file 刪除清單.txt] [其他選項同上]
                                               增量更新：加一個分段，同 id 的新文件蓋掉舊的
   leansearch delete -i <索引目錄> [<id>…] [--file 刪除清單.txt]
                                               從索引刪掉文件（清單每行一個 id）
-  leansearch compact -i <索引目錄>             把所有分段合成一個（不需要原始 JSONL）
+  leansearch compact -i <索引目錄> [--jobs N]  把所有分段合成一個（不需要原始 JSONL）
   leansearch search -i <索引目錄> [-n 筆數] [--json] [--and|--or] [--boost stars=1] <查詢…>
   leansearch search <docs.jsonl> [-n 筆數] [--json] [--and|--or] [--boost stars=1] <查詢…>
                                               查詢語法：a OR b、+必要、-排除、\"片語\"、title:詞、tag:詞、
@@ -46,7 +47,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost", "--port", "--host", "-r", "--queries"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost", "--port", "--host", "-r", "--queries", "--jobs"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -68,10 +69,14 @@ def Args.nat (a : Args) (k : String) : Except String (Option Nat) :=
 
 def Args.has (a : Args) (f : String) : Bool := a.flags.contains f
 
-def loadDocs (paths : Array String) : IO (Array Doc) := do
+/-- `--jobs N`：平行處理用幾個執行緒；沒給或給 0 時用全部核心。 -/
+def Args.jobs (a : Args) : Except String Nat := do
+  return (← a.nat "--jobs").getD 0
+
+def loadDocs (paths : Array String) (jobs : Nat := 0) : IO (Array Doc) := do
   let mut docs := #[]
   for p in paths do
-    let (ds, errs) ← readJsonl p
+    let (ds, errs) ← readJsonl p jobs
     for e in errs do IO.eprintln s!"略過 {p} {e}"
     docs := docs ++ ds
   return dedupById docs
@@ -136,6 +141,10 @@ def docsDirSize (dir : System.FilePath) : IO Nat := do
       total := total + (← dirSize (e.path / "docs"))
   return total
 
+/-- 建好的索引留到程式結束才放掉：上千萬筆 postings 一筆一筆釋放要好幾秒，
+程式結束時作業系統一次收回就好。 -/
+initialize keepUntilExit : IO.Ref (Array Index) ← IO.mkRef #[]
+
 def cmdIndex (a : Args) : IO UInt32 := do
   let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定索引目錄"; return 2
   if a.pos.isEmpty then IO.eprintln "請給 JSONL 文件檔"; return 2
@@ -146,20 +155,22 @@ def cmdIndex (a : Args) : IO UInt32 := do
     | some s => match BodyMode.parse? s with
       | some m => pure m
       | none => IO.eprintln s!"--body 要是 full、summary 或 none，收到 {s}"; return 2
+  let jobs ← IO.ofExcept a.jobs
   let t0 ← IO.monoMsNow
-  let mut docs ← loadDocs a.pos
+  let mut docs ← loadDocs a.pos jobs
   if let some fp := a.opts["--filter"]? then
     let f ← loadFilter fp
     let before := docs.size
     docs := docs.filter f.accepts
     IO.println s!"過濾：{before} 份中收 {docs.size} 份"
-  let ix := Index.build docs
+  let ix := Index.build docs jobs
+  keepUntilExit.modify (·.push ix)
   let dir := System.FilePath.mk out
   if a.has "--add" then
     let deletes ← match a.opts["--delete-file"]? with
       | some f => readIdList f
       | none => pure #[]
-    let info? ← addSegment ix dir deletes shards chunk body
+    let info? ← addSegment ix dir deletes shards chunk body jobs
     let t1 ← IO.monoMsNow
     let mi ← MultiIndex.openDir dir
     match info? with
@@ -169,7 +180,7 @@ def cmdIndex (a : Args) : IO UInt32 := do
     IO.println s!"索引現在有 {mi.numDocs} 份有效文件、{mi.segs.size} 個分段（{mi.numDead} 份舊版本或已刪除）"
     if mi.segs.size ≥ 8 then IO.println "分段多了，可以用 leansearch compact 合併"
   else
-    let info ← createIndex ix dir shards chunk body
+    let info ← createIndex ix dir shards chunk body jobs
     let t1 ← IO.monoMsNow
     let size ← dirSize dir
     let docsSize ← docsDirSize dir
@@ -188,7 +199,7 @@ def cmdSearch (a : Args) : IO UInt32 := do
     | some dir => pure ((← MultiIndex.openDir dir).searcher, a.pos)
     | none =>
       let some path := a.pos[0]? | IO.eprint usage; return 2
-      pure (Searcher.ofIndex (Index.build (← loadDocs #[path])), a.pos.extract 1 a.pos.size)
+      pure (Searcher.ofIndex (Index.build (← loadDocs #[path]) 0), a.pos.extract 1 a.pos.size)
   let query := " ".intercalate words.toList
   let q := parseQuery query
   if q.isEmpty then IO.eprintln "請給查詢字串"; return 2
@@ -209,7 +220,7 @@ def cmdStats (a : Args) : IO UInt32 := do
     IO.println s!"索引大小：{← dirSize dir} 位元組"
   | none =>
     let some path := a.pos[0]? | IO.eprint usage; return 2
-    let ix := Index.build (← loadDocs #[path])
+    let ix := Index.build (← loadDocs #[path]) 0
     IO.println s!"文件數：{ix.numDocs}"
     IO.println s!"詞數：{ix.postings.size}"
     IO.println s!"postings 數：{ix.postings.fold (fun acc _ ps => acc + ps.size) 0}"
@@ -293,7 +304,7 @@ def cmdCompact (a : Args) : IO UInt32 := do
   let some dir := a.opts["-i"]? | IO.eprintln "請用 -i 指定索引目錄"; return 2
   let before ← dirSize dir
   let t0 ← IO.monoMsNow
-  let info ← compactIndex dir (← IO.ofExcept (a.nat "--shards"))
+  let info ← compactIndex dir (← IO.ofExcept (a.nat "--shards")) (← IO.ofExcept a.jobs)
   let t1 ← IO.monoMsNow
   IO.println s!"合併完成：{info.numDocs} 份文件、{info.numTerms} 個詞，{t1 - t0} ms"
   IO.println s!"大小：{before} → {← dirSize dir} 位元組"
@@ -375,7 +386,7 @@ def openEngine (a : Args) : IO Engine := do
   | some dir => Engine.ofMulti (← MultiIndex.openDir dir)
   | none =>
     let some path := a.pos[0]? | throw <| IO.userError "請用 -i 指定索引目錄，或給 JSONL 檔"
-    return Engine.ofIndex (Index.build (← loadDocs #[path]))
+    return Engine.ofIndex (Index.build (← loadDocs #[path]) 0)
 
 /-- 索引的版本戳記：`index.json`（或舊版的 `meta.json`）的修改時間。 -/
 def indexStamp (dir : System.FilePath) : IO String := do

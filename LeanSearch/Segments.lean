@@ -101,28 +101,28 @@ def clearIndexDir (dir : FilePath) : IO Unit := do
 
 /-- 建一個全新的索引（一個分段），舊的索引整個換掉。 -/
 def createIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
-    (body : BodyMode := .full) : IO StoreInfo := do
+    (body : BodyMode := .full) (jobs : Nat := 1) : IO StoreInfo := do
   clearIndexDir dir
   let name := segName 1
-  let info ← writeIndex ix (dir / name) shards chunk body
+  let info ← writeIndex ix (dir / name) shards chunk body jobs
   writeManifest dir { segments := #[{ name }], next := 2 }
   return info
 
 /-- 加一個分段：`ix` 裡的文件蓋掉舊的同 id 文件，`deletes` 刪掉舊文件。
 目錄還不是索引時就建新的。回傳新分段的資訊（只刪不加時是 `none`）。 -/
 def addSegment (ix : Index) (dir : FilePath) (deletes : Array String := #[])
-    (shards : Option Nat := none) (chunk : Option Nat := none) (body : BodyMode := .full) :
-    IO (Option StoreInfo) := do
+    (shards : Option Nat := none) (chunk : Option Nat := none) (body : BodyMode := .full)
+    (jobs : Nat := 1) : IO (Option StoreInfo) := do
   unless ← isIndexDir dir do
     if !deletes.isEmpty && ix.numDocs == 0 then
       throw <| IO.userError s!"{dir} 還不是索引，沒有東西可以刪"
-    return some (← createIndex ix dir shards chunk body)
+    return some (← createIndex ix dir shards chunk body jobs)
   let m ← readManifest dir
   let mut entry : SegEntry := { name := "", deletes }
   let mut info := none
   if ix.numDocs > 0 then
     let name := segName m.next
-    info := some (← writeIndex ix (dir / name) shards chunk body)
+    info := some (← writeIndex ix (dir / name) shards chunk body jobs)
     entry := { entry with name }
   writeManifest dir { segments := m.segments.push entry, next := m.next + 1 }
   return info
@@ -244,7 +244,7 @@ end MultiIndex
 
 /-- 把所有分段合成一個。不需要原始文件：postings 直接重新編號後合併。
 回傳新分段的資訊。 -/
-def compactIndex (dir : FilePath) (shards : Option Nat := none) : IO StoreInfo := do
+def compactIndex (dir : FilePath) (shards : Option Nat := none) (jobs : Nat := 1) : IO StoreInfo := do
   let mi ← MultiIndex.openDir dir
   let body := mi.body
   let chunk := body.defaultChunk
@@ -275,8 +275,8 @@ def compactIndex (dir : FilePath) (shards : Option Nat := none) : IO StoreInfo :
       let live := (Array.range (hi - lo)).map (· + lo) |>.filter s.isLive
       if live.isEmpty then continue
       let docs ← s.disk.getDocs live
+      w ← w.addAll body docs jobs
       for d in docs, i in live do
-        w ← w.add (body.apply d)
         ids := ids.push d.id
         lens := lens.push s.disk.docLen[i]!
   w.finish
@@ -291,7 +291,7 @@ def compactIndex (dir : FilePath) (shards : Option Nat := none) : IO StoreInfo :
         if !mapped.isEmpty then
           post := post.alter t fun old => some ((old.getD #[]) ++ mapped)
   let shards := (shards.getD (defaultShards post.size)).max 1
-  let info ← writeSegmentRest out post lens ids shards chunk body
+  let info ← writeSegmentRest out post lens ids shards chunk body jobs
   -- 先換 index.json，再刪舊分段
   writeManifest dir { segments := #[{ name }], next := mi.manifest.next + 1 }
   for e in mi.manifest.segments do

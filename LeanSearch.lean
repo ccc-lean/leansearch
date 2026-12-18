@@ -1,4 +1,5 @@
 import LeanSearch.Tokenize
+import LeanSearch.Par
 import LeanSearch.Doc
 import LeanSearch.Index
 import LeanSearch.Snippet
@@ -18,5 +19,5 @@ import LeanSearch.Query
 import LeanSearch.Server
 
 namespace LeanSearch
-def version : String := "1.2.0"
+def version : String := "1.3.0"
 end LeanSearch

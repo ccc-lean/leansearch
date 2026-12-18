@@ -68,10 +68,15 @@ def summaryChars : Nat := 300
 def BodyMode.apply (m : BodyMode) (d : Doc) : Doc :=
   match m with
   | .full => d
-  | .summary =>
-    let cs := d.body.toList
-    if cs.length ≤ summaryChars then d
-    else { d with body := String.ofList (cs.take summaryChars) ++ "…" }
+  | .summary => Id.run do
+    -- 只走前 summaryChars 個字，不把整篇內文轉成字元串列
+    let s := d.body
+    let mut p : String.Pos.Raw := 0
+    for _ in [0:summaryChars] do
+      if String.Pos.Raw.atEnd s p then return d
+      p := String.Pos.Raw.next s p
+    if String.Pos.Raw.atEnd s p then return d
+    return { d with body := String.Pos.Raw.extract s 0 p ++ "…" }
   | .none => { d with body := "" }
 
 structure StoreInfo where
@@ -183,14 +188,35 @@ def DocWriter.new (dir : FilePath) (chunk : Nat) (body : BodyMode) : IO DocWrite
   IO.FS.createDirAll (dir / "body")
   return { docs := { dir, chunk }, bodies := some { dir, chunk, path := bodyChunkPath, offName := "body.off" } }
 
+/-- 一份文件要寫的行：文件塊一行，留內文時再加內文塊一行。`d` 已經依 BodyMode 處理過。 -/
+def docLines (separateBody : Bool) (d : Doc) : String × Option String :=
+  if separateBody then
+    ({ d with body := "" }.toLine, some (String.fromUTF8! (FastJson.pushStr .empty d.body)))
+  else (d.toLine, none)
+
+def DocWriter.addLines (w : DocWriter) (l : String × Option String) : IO DocWriter := do
+  let docs ← w.docs.add l.1
+  match w.bodies, l.2 with
+  | some b, some bl => return { docs, bodies := some (← b.add bl) }
+  | _, _ => return { w with docs }
+
 /-- `d` 已經依 BodyMode 處理過。 -/
-def DocWriter.add (w : DocWriter) (d : Doc) : IO DocWriter := do
-  match w.bodies with
-  | none => return { w with docs := ← w.docs.add d.toLine }
-  | some b =>
-    let docs ← w.docs.add { d with body := "" }.toLine
-    let b ← b.add (String.fromUTF8! (FastJson.pushStr .empty d.body))
-    return { docs, bodies := some b }
+def DocWriter.add (w : DocWriter) (d : Doc) : IO DocWriter :=
+  w.addLines (docLines w.bodies.isSome d)
+
+/-- 依序寫入多份文件；每批的處理和轉成 JSON 分給 `jobs` 個核心做。 -/
+def DocWriter.addAll (w : DocWriter) (body : BodyMode) (docs : Array Doc) (jobs : Nat := 1) :
+    IO DocWriter := do
+  let sep := w.bodies.isSome
+  let batch := 4096
+  let mut w := w
+  let mut lo := 0
+  while lo < docs.size do
+    let hi := min docs.size (lo + batch)
+    let lines := Par.map jobs (docs.extract lo hi) fun d => docLines sep (body.apply d)
+    for l in lines do w ← w.addLines l
+    lo := hi
+  return w
 
 def DocWriter.finish (w : DocWriter) : IO Unit := do
   w.docs.finish
@@ -200,11 +226,11 @@ def encodePostings (ps : Array Posting) : ByteArray := Id.run do
   let mut b := ByteArray.empty
   let mut prev := 0
   for p in ps do
-    let other := p.counts.title != 0 || p.counts.tags != 0
+    let other := p.title != 0 || p.tags != 0
     b := b.pushVarint ((p.doc - prev) * 2 + (if other then 1 else 0))
-    b := b.pushVarint p.counts.body
+    b := b.pushVarint p.body
     if other then
-      b := (b.pushVarint p.counts.title).pushVarint p.counts.tags
+      b := (b.pushVarint p.title).pushVarint p.tags
     prev := p.doc
   return b
 
@@ -225,7 +251,7 @@ def decodePostings (bs : ByteArray) (df : Nat) : Option (Array Posting) := do
       g := g'
       r := r4
     prev := prev + d / 2
-    out := out.push { doc := prev, counts := ⟨t, g, b⟩ }
+    out := out.push ⟨prev, t, g, b⟩
   return out
 
 /-- 把一個分片內的詞（已排序）編成位元組。 -/
@@ -326,8 +352,8 @@ def decodeShard (data : ByteArray) : Except String (Array (String × Array Posti
 
 /-- 寫分段的其餘部分（文件塊以外）：docs.bin、ids.txt、詞典分片，最後寫 meta.json。 -/
 def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Posting))
-    (docLen : Array FieldCounts) (ids : Array String) (shards chunk : Nat) (body : BodyMode) :
-    IO StoreInfo := do
+    (docLen : Array FieldCounts) (ids : Array String) (shards chunk : Nat) (body : BodyMode)
+    (jobs : Nat := 1) : IO StoreInfo := do
   IO.FS.createDirAll (dir / "terms")
   IO.FS.writeBinFile (dir / "docs.bin") (encodeDocLens docLen)
   IO.FS.writeFile (dir / "ids.txt") (idsText ids)
@@ -335,9 +361,17 @@ def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Post
   for (t, ps) in postings do
     let s := shardOf t shards
     buckets := buckets.modify s (·.push (t, ps))
-  for s in [0:shards] do
-    let sorted := buckets[s]!.qsort (fun a b => a.1 < b.1)
-    IO.FS.writeBinFile (shardPath dir s) (encodeShard sorted)
+  -- 排序和編碼分給多個核心；一批最多 jobs × 4 個分片，免得全部分片同時留在記憶體
+  let jobs := Par.resolve jobs
+  let per := jobs * 4
+  let mut lo := 0
+  while lo < shards do
+    let hi := min shards (lo + per)
+    let encoded := Par.map jobs (buckets.extract lo hi) fun bk =>
+      encodeShard (bk.qsort (fun a b => a.1 < b.1))
+    for e in encoded, s in [lo:hi] do
+      IO.FS.writeBinFile (shardPath dir s) e
+    lo := hi
   let info : StoreInfo := {
     numDocs := docLen.size
     numTerms := postings.size
@@ -352,7 +386,7 @@ def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Post
 /-- 把記憶體內的索引寫到目錄 `dir`。目錄裡若已有舊索引（有 meta.json）會整個換掉；
 若目錄非空又不是索引，就拒絕寫入，避免蓋掉別的檔案。 -/
 def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
-    (body : BodyMode := .full) : IO StoreInfo := do
+    (body : BodyMode := .full) (jobs : Nat := 1) : IO StoreInfo := do
   let shards := (shards.getD (defaultShards ix.postings.size)).max 1
   let chunk := (chunk.getD body.defaultChunk).max 1
   if ← dir.pathExists then
@@ -367,11 +401,9 @@ def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chun
   IO.FS.createDirAll (dir / "terms")
   IO.FS.createDirAll (dir / "docs")
   -- 文件原文
-  let mut w ← DocWriter.new dir chunk body
-  for d in ix.docs do
-    w ← w.add (body.apply d)
+  let w ← (← DocWriter.new dir chunk body).addAll body ix.docs jobs
   w.finish
-  writeSegmentRest dir ix.postings ix.docLen (ix.docs.map (·.id)) shards chunk body
+  writeSegmentRest dir ix.postings ix.docLen (ix.docs.map (·.id)) shards chunk body jobs
 
 /-- 從磁碟開啟的索引。只載入文件長度，其他部分搜尋時才讀。 -/
 structure DiskIndex where
