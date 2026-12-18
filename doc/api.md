@@ -6,8 +6,9 @@ leansearch serve -i idx --host 0.0.0.0 --port 9000 --quiet
 ```
 
 伺服器只收 `GET` 和 `HEAD`，每次回應後關閉連線，回應都帶 `Access-Control-Allow-Origin: *`，
-所以網頁可以直接用 `fetch` 呼叫。索引目錄有變（`index --add`、`delete`、`compact`）時，
-下一個請求會自動重新開啟索引，不用重開伺服器。只支援 IPv4 位址。
+所以網頁可以直接用 `fetch` 呼叫。索引目錄有變（`index --add`、`delete`、`compact`）時會自動重新開啟索引，
+不用重開伺服器：Linux 上在背景監看（約 0.2 秒後換新），其他平台或 `--no-watch` 時在下一個請求檢查。
+只支援 IPv4 位址。Linux 上用 epoll 和 `--workers N` 個工作執行緒（預設是核心數），`--net uv` 改用 libuv。
 
 ## `GET /search`
 
