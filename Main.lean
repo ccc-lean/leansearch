@@ -34,6 +34,8 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
                                               HTTP 搜尋 API：/search?q=、/doc?id=、/export?q=、/stats，/ 是搜尋頁
   leansearch export -i <索引目錄> [-o 輸出.jsonl] [--max N] [--boost stars] [查詢…]
                                               匯出網站用的精簡 JSONL（查詢空白就匯出全部）
+  leansearch bench -i <索引目錄> [-r 次數] [--queries 查詢檔]
+                                              量測開啟和查詢時間、記憶體
   leansearch tokenize <文字…>                 顯示分詞結果
   leansearch version
 "
@@ -44,7 +46,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost", "--port", "--host"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost", "--port", "--host", "-r", "--queries"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -157,7 +159,7 @@ def cmdIndex (a : Args) : IO UInt32 := do
     let deletes ← match a.opts["--delete-file"]? with
       | some f => readIdList f
       | none => pure #[]
-    let info? ← addSegment ix dir deletes shards (chunk.getD 256) body
+    let info? ← addSegment ix dir deletes shards chunk body
     let t1 ← IO.monoMsNow
     let mi ← MultiIndex.openDir dir
     match info? with
@@ -167,7 +169,7 @@ def cmdIndex (a : Args) : IO UInt32 := do
     IO.println s!"索引現在有 {mi.numDocs} 份有效文件、{mi.segs.size} 個分段（{mi.numDead} 份舊版本或已刪除）"
     if mi.segs.size ≥ 8 then IO.println "分段多了，可以用 leansearch compact 合併"
   else
-    let info ← createIndex ix dir shards (chunk.getD 256) body
+    let info ← createIndex ix dir shards chunk body
     let t1 ← IO.monoMsNow
     let size ← dirSize dir
     let docsSize ← docsDirSize dir
@@ -421,6 +423,55 @@ def cmdExport (a : Args) : IO UInt32 := do
   | none => IO.print body
   return 0
 
+/-- 目前行程用的記憶體（Linux 的 VmRSS），讀不到時是 0。 -/
+def rssKB : IO Nat := do
+  try
+    let s ← IO.FS.readFile "/proc/self/status"
+    for l in s.splitOn "\n" do
+      if l.startsWith "VmRSS:" then
+        return ((l.drop 6).trimAscii.toString.splitOn " ").head!.toNat?.getD 0
+    return 0
+  catch _ => return 0
+
+def defaultBenchQueries : Array String := #[
+  "lean", "tactic", "proof assistant", "theorem prover", "category theory", "\"type theory\"",
+  "sat solver", "mathlib tactic", "lean:4 stars:>=100", "parser combinator", "web server",
+  "定理", "machine learning", "formal verification", "-mathlib4 algebra", "title:lean"]
+
+def cmdBench (a : Args) : IO UInt32 := do
+  let some dir := a.opts["-i"]? | IO.eprintln "請用 -i 指定索引目錄"; return 2
+  let reps := (← IO.ofExcept (a.nat "-r")).getD 5
+  let queries ← match a.opts["--queries"]? with
+    | some f => pure (((← IO.FS.readFile f).splitOn "\n").map (·.trimAscii.toString) |>.filter (!·.isEmpty)).toArray
+    | none => pure defaultBenchQueries
+  let rss0 ← rssKB
+  let t0 ← IO.monoNanosNow
+  let mi ← MultiIndex.openDir dir
+  let t1 ← IO.monoNanosNow
+  let s := mi.searcher
+  IO.println s!"索引：{dir}，{mi.numDocs} 份文件，{mi.segs.size} 個分段，內文 {mi.body.toString}，{(← dirSize dir) / 1024} KB"
+  IO.println s!"開啟：{(t1 - t0) / 1000000} ms"
+  let mut all : Array Nat := #[]
+  for q in queries do
+    let pq := parseQuery q
+    let mut times := #[]
+    let mut hits := 0
+    for _ in [0:reps] do
+      let a0 ← IO.monoNanosNow
+      let r ← search s pq {}
+      let a1 ← IO.monoNanosNow
+      times := times.push ((a1 - a0) / 1000)
+      hits := r.matched
+    let sorted := times.qsort (· < ·)
+    all := all ++ times
+    IO.println s!"  {fmtScore (sorted[sorted.size / 2]!.toFloat / 1000) 1} ms  ({hits} 筆)  {q}"
+  let sorted := all.qsort (· < ·)
+  let pct (p : Nat) : String := fmtScore (sorted[min (sorted.size - 1) (sorted.size * p / 100)]!.toFloat / 1000) 1
+  let mean := (all.foldl (· + ·) 0).toFloat / all.size.toFloat / 1000
+  IO.println s!"查詢 {queries.size} 個 × {reps} 次：平均 {fmtScore mean 1} ms，中位數 {pct 50} ms，p95 {pct 95} ms，最慢 {pct 100} ms"
+  IO.println s!"記憶體：{(← rssKB) / 1024} MB（開啟前 {rss0 / 1024} MB）"
+  return 0
+
 def run (cmd : String) (rest : List String) : IO UInt32 := do
   let a ← IO.ofExcept (parseArgs rest)
   match cmd with
@@ -437,6 +488,7 @@ def run (cmd : String) (rest : List String) : IO UInt32 := do
   | "filter" => cmdFilter a
   | "serve" => cmdServe a
   | "export" => cmdExport a
+  | "bench" => cmdBench a
   | _ => IO.eprint usage; return 2
 
 def main (args : List String) : IO UInt32 := do

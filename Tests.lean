@@ -115,7 +115,7 @@ def testStore : TestM Unit := do
   let base ← IO.FS.createTempDir
   let dir := base / "ix"
   let ix := Index.build sampleDocs
-  let info ← writeIndex ix dir (some 3) 2
+  let info ← writeIndex ix dir (some 3) (some 2)
   checkEq "store numDocs" info.numDocs 5
   let dix ← DiskIndex.openDir dir
   checkEq "store docLen" dix.docLen ix.docLen
@@ -129,9 +129,27 @@ def testStore : TestM Unit := do
   checkEq "store getDocs" (docs.map (·.id)) #["e", "a", "d"]
   checkEq "store doc body" docs[2]!.body sampleDocs[3]!.body
   checkEq "store doc tags" docs[0]!.tags #["misc"]
+  -- v1.0：內文分開存
+  check "store body.off" (← (dir / "body.off").pathExists)
+  let light ← dix.getDocs #[4, 0, 3] false
+  checkEq "store light ids" (light.map (·.id)) #["e", "a", "d"]
+  check "store light no body" (light.all (·.body.isEmpty))
+  checkEq "store light title" light[2]!.title sampleDocs[3]!.title
+  -- 舊格式（內文在文件塊裡、沒有位置檔）照樣能讀
+  let all ← dix.getDocs (Array.range 5)
+  IO.FS.removeDirAll (dir / "body")
+  for f in ["body.off", "docs.off"] do IO.FS.removeFile (dir / f)
+  for c in [0:3] do
+    let part := all.extract (c * 2) (c * 2 + 2)
+    unless part.isEmpty do
+      IO.FS.writeFile (chunkPath dir c) ("\n".intercalate (part.map (·.toJson.compress)).toList ++ "\n")
+  let old ← DiskIndex.openDir dir
+  let od ← old.getDocs #[4, 0, 3] false
+  checkEq "store old format body" od[2]!.body sampleDocs[3]!.body
+  checkEq "store old format ids" (od.map (·.id)) #["e", "a", "d"]
   checkEq "store countPostings" (← dix.countPostings) (ix.postings.fold (fun acc _ ps => acc + ps.size) 0)
   -- 重寫成較少分片，舊檔要清掉
-  let _ ← writeIndex (Index.build (sampleDocs.extract 0 2)) dir (some 1) 256
+  let _ ← writeIndex (Index.build (sampleDocs.extract 0 2)) dir (some 1) (some 256)
   let dix ← DiskIndex.openDir dir
   checkEq "store rewrite" dix.numDocs 2
   checkEq "store rewrite shards" (← (dir / "terms").readDir).size 1
@@ -147,7 +165,7 @@ def testStore : TestM Unit := do
   let lix := Index.build longDocs
   for m in [BodyMode.full, .summary, .none] do
     let d := base / s!"body-{m.toString}"
-    let _ ← writeIndex lix d none 256 m
+    let _ ← writeIndex lix d none (some 256) m
     let dix ← DiskIndex.openDir d
     checkEq s!"body mode saved {m.toString}" dix.info.body m
     let a := (lix.search "lean").map (·.doc)
@@ -724,8 +742,8 @@ def testSegments : TestM Unit := do
     checkEq s!"v1 compact {q}" (← multiResults mi q) (memResults (Index.build ((docsA.extract 0 15) ++ docsB)) q)
   -- 內文存法不同時，合併用留得最少的
   let mixed := base / "mixed"
-  let _ ← createIndex (Index.build docsA) mixed none 256 .full
-  let _ ← addSegment (Index.build docsB) mixed #[] none 256 .none
+  let _ ← createIndex (Index.build docsA) mixed none (some 256) .full
+  let _ ← addSegment (Index.build docsB) mixed #[] none (some 256) .none
   let mi ← MultiIndex.openDir mixed
   checkEq "mixed body" mi.body.toString "none"
   let _ ← compactIndex mixed
@@ -888,6 +906,12 @@ def testQuery : TestM Unit := do
     let b ← search mi (parseQuery qs)
     checkEq s!"multi same {qs}" (b.hits.map (·.data.id)) (a.hits.map (·.data.id))
     check s!"multi score {qs}" ((a.hits.zip b.hits).all fun (x, y) => (x.score - y.score).abs < 1e-9)
+  -- 片語在很後面（超過 maxUnits）時不排除
+  let longDoc : Doc := { id := "long", title := "Long", body := String.join (List.replicate 50 "filler word ") ++ "proof assistant" }
+  let lix := Searcher.ofIndex (Index.build #[longDoc])
+  checkEq "phrase beyond limit kept" (← qIds lix "\"proof assistant\"" { maxUnits := 20 }) #["long"]
+  checkEq "phrase within limit found" (← qIds lix "\"proof assistant\"" { maxUnits := 500 }) #["long"]
+  checkEq "phrase absent dropped" (← qIds lix "\"assistant proof\"" { maxUnits := 500 }) #[]
   -- 沒有內文的索引：片語無法確認，但不排除
   let dir2 := base / "nobody"
   let _ ← writeIndex (Index.build qDocs) dir2 (body := .none)

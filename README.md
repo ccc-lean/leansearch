@@ -173,11 +173,11 @@ leansearch search -i idx --boost stars=0.3 theorem prover   # 星數多的往前
 leansearch search -i idx 'lean:4' --boost stars             # 只有條件：依星數排
 ```
 
-排名先算 BM25F（標題 3、標籤 2、內文 1），再對前 200 名讀出文件做第二輪：
+排名先算 BM25F（標題 3、標籤 2、內文 1），再對前 100 名讀出文件做第二輪：
 片語整段出現 ×1.3、查詢詞在內文中靠得越近加分越多（最多 ×1.3）、
 `--boost 欄位=權重` 再乘上 1 + 權重 × log10(1 + 值)。
-片語和詞距要看內文；`--body none` 的索引只能看標題和 `meta.description`，片語找不到時不排除也不加分。
-`>` `<` 在 shell 裡要加引號。1,255 個 repo 的索引上一次查詢約 0.06–0.5 秒（含開索引）。
+片語和詞距要看內文（只看前 5000 個字，更後面才出現的片語不排除也不加分）；`--body none` 的索引只能看標題和 `meta.description`，片語找不到時不排除也不加分。
+`>` `<` 在 shell 裡要加引號。
 
 ### HTTP 搜尋 API
 
@@ -202,6 +202,32 @@ leansearch stats data/sample.jsonl
 leansearch tokenize "Nat.add_comm 證明自然數"
 ```
 
+### 效能
+
+`bench -i 索引` 量開索引和一組查詢的時間與記憶體（`--queries 檔案` 換成自己的查詢，一行一個）：
+
+```sh
+leansearch bench -i idx -r 3
+```
+
+實測（2026-12-18，雲端 Linux 容器，單執行緒）。真實資料是 1,260 個至少 10 顆星的 Lean repo，
+大量資料是把它複製 30 份、改掉 id 的 37,800 份文件（約等於 GitHub 上所有主要語言是 Lean 的 repo 數）：
+
+| 資料 | `--body` | 索引大小 | 建索引 | 建索引記憶體 | 查詢平均 | 中位數 | p95 |
+|---|---|---|---|---|---|---|---|
+| 1,260 repo | `full` | 14.4 MB | 1.7 秒 | 139 MB | 29 ms | 29 ms | 117 ms |
+| 37,800 份 | `full` | 405 MB | 41 秒 | 1.5 GB | 51 ms | 35 ms | 276 ms |
+| 37,800 份 | `summary` | 71 MB | 44 秒 | 1.5 GB | 33 ms | 16 ms | 283 ms |
+| 37,800 份 | `none` | 59 MB | 41 秒 | 1.5 GB | 30 ms | 14 ms | 247 ms |
+
+- 查詢時的記憶體約 80–120 MB，不隨資料量成比例增加（索引留在磁碟上，只讀用到的分片和文件塊）。
+- 最慢的是只有條件沒有詞的查詢（例如 `lean:4 'stars:>=100'`），要看過每一份文件的 meta，37,800 份約 0.3 秒；
+  內文另外存，所以這種查詢不會讀到內文。
+- 建索引時整批文件都在記憶體裡。記憶體不夠時分批 `--add`（每批 9,450 份約 450 MB），
+  需要時再 `compact`（37,800 份約 1.2 GB、5 秒）。
+
+索引格式見 `doc/format.md`。
+
 ## 程式結構
 
 | 檔案 | 內容 |
@@ -211,7 +237,7 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/Index.lean` | 倒排索引、BM25（標題與標籤加權） |
 | `LeanSearch/Snippet.lean` | 搜尋結果摘要與命中標示 |
 | `LeanSearch/Binary.lean` | varint、字串編碼、FNV-1a 雜湊 |
-| `LeanSearch/Store.lean` | 磁碟索引格式（分片詞典、文件塊、內文存放模式） |
+| `LeanSearch/Store.lean` | 磁碟索引格式（分片詞典、文件塊與位置檔、內文另存、內文存放模式） |
 | `LeanSearch/Url.lean` | URL 解析、正規化、相對網址 |
 | `LeanSearch/Html.lean` | HTML 轉文字，抓標題、描述、連結、robots 標記 |
 | `LeanSearch/Fetch.lean` | 用 curl 抓網頁，回應轉成文件 |

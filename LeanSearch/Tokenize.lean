@@ -82,16 +82,23 @@ def tokenize (s : String) : Array String := Id.run do
 /-- 比對片語和詞距用的「字」序列：英數字詞（規則同 `tokenize`）和單一個 CJK 字，依原文順序。 -/
 def wordUnits (s : String) (maxUnits : Nat := 1000000) : Array String := Id.run do
   let mut out : Array String := #[]
-  let mut word : Array Char := #[]
-  for c0 in s.toList do
-    if out.size ≥ maxUnits then break
-    let c := normalizeChar c0
-    if isWordChar c then word := word.push c
+  let mut word := ""
+  let mut wlen := 0
+  let mut i : String.Pos.Raw := 0
+  let stop := s.rawEndPos
+  while i < stop && out.size < maxUnits do
+    let c0 := i.get s
+    i := i.next s
+    let c := if c0.toNat < 0x80 then (if c0.isUpper then c0.toLower else c0) else normalizeChar c0
+    if isWordChar c then
+      word := word.push c
+      wlen := wlen + 1
     else
-      out := flushWord word out
-      word := #[]
-      if isCJK c then out := out.push (String.singleton c)
-  out := flushWord word out
+      if wlen > 0 && wlen ≤ maxTokenLen then out := out.push word
+      word := ""
+      wlen := 0
+      if c0.toNat ≥ 0x80 && isCJK c then out := out.push (String.singleton c)
+  if wlen > 0 && wlen ≤ maxTokenLen then out := out.push word
   return out
 
 /-- 分詞後去掉重複，保留第一次出現的順序。 -/

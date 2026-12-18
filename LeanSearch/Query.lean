@@ -246,12 +246,15 @@ def containsSeq (hay needle : Array String) : Bool := Id.run do
 def minSpan (units : Array String) (groups : Array (Std.HashSet String)) : Option Nat := Id.run do
   let k := groups.size
   if k == 0 then return none
-  -- 每個位置屬於哪些組
+  -- 每個字屬於哪些組（查一次表就好）
+  let mut groupOf : Std.HashMap String (Array Nat) := {}
+  for g in groups, gi in [0:k] do
+    for u in g do groupOf := groupOf.alter u fun old => some ((old.getD #[]).push gi)
   let hits : Array (Nat × Nat) := Id.run do
     let mut out := #[]
     for u in units, i in [0:units.size] do
-      for g in groups, gi in [0:k] do
-        if g.contains u then out := out.push (i, gi)
+      if let some gs := groupOf[u]? then
+        for gi in gs do out := out.push (i, gi)
     return out
   let mut count : Array Nat := Array.replicate k 0
   let mut covered := 0
@@ -277,7 +280,8 @@ structure Searcher where
   stats : CorpusStats
   docLen : Nat → FieldCounts
   postingsFor : Array String → IO (Array (Array Posting))
-  getDocs : Array Nat → IO (Array Doc)
+  /-- 讀文件；第二個參數 false 時可以不讀內文（只有內文分開存的索引會省下來）。 -/
+  getDocs : Array Nat → Bool → IO (Array Doc)
   /-- 所有有效文件（只有條件、沒有詞的查詢用）。 -/
   allDocs : IO (Array Nat)
 
@@ -285,14 +289,14 @@ def Searcher.ofIndex (ix : Index) : Searcher where
   stats := ix.stats
   docLen := fun i => ix.docLen[i]!
   postingsFor := fun ts => return ts.map fun t => ix.postings.getD t #[]
-  getDocs := fun ids => return ids.map fun i => ix.docs[i]!
+  getDocs := fun ids _ => return ids.map fun i => ix.docs[i]!
   allDocs := return Array.range ix.numDocs
 
 def MultiIndex.searcher (mi : MultiIndex) : Searcher where
   stats := mi.stats
   docLen := fun i => mi.docLen[i]!
   postingsFor := mi.postingsFor
-  getDocs := mi.getDocs
+  getDocs := fun ids body => mi.getDocs ids body
   allDocs := return mi.segs.foldl (fun acc s =>
     acc ++ ((Array.range s.disk.numDocs).filter s.isLive).map (· + s.base)) #[]
 
@@ -313,13 +317,13 @@ structure SearchOptions where
   /-- 依 `meta` 數值加權：分數 × (1 + 權重 × log10(1 + 值))。 -/
   boosts : Array (String × Float) := #[]
   /-- 第二輪排名看前幾名。 -/
-  window : Nat := 200
+  window : Nat := 100
   /-- 詞距加分上限（查詢詞緊鄰時）。 -/
   proximity : Float := 0.3
   /-- 片語整段出現的加分。 -/
   phraseBonus : Float := 0.3
-  /-- 詞距只看內文前幾個字。 -/
-  maxUnits : Nat := 20000
+  /-- 片語和詞距只看標題和內文的前幾個字。 -/
+  maxUnits : Nat := 5000
   deriving Inhabited, Repr
 
 structure Result where
@@ -391,25 +395,28 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
     (q.clauses.map fun c => Std.HashSet.ofArray (c.filterMap fun g => (wordUnits (" ".intercalate g.toList))[0]?)) ++
     (q.required.map fun g => Std.HashSet.ofArray ((wordUnits (" ".intercalate g.toList)).extract 0 1))
   let groups := groups.filter (!·.isEmpty)
+  let needUnits := !q.phrases.isEmpty || !q.excludedPhrases.isEmpty || groups.size ≥ 2
   let mut out : Array Result := #[]
   let mut i := 0
   while i < sorted.size && out.size < window do
-    let batch := sorted.extract i (i + 64)
-    let docs ← s.getDocs (batch.map (·.1))
-    for (d, sc) in batch, doc in docs do
+    let batch := sorted.extract i (i + max 16 (min 256 (window - out.size)))
+    -- 先讀不含內文的文件做 meta / site 過濾，需要片語或詞距時才讀通過者的內文
+    let light ← s.getDocs (batch.map (·.1)) false
+    let pass := (batch.zip light).filter fun (_, doc) =>
+      q.metas.all (·.check doc) && (q.sites.isEmpty || q.sites.any (siteMatches · doc.url))
+    let docs ← if needUnits && !pass.isEmpty then s.getDocs (pass.map (·.1.1)) true
+      else pure (pass.map (·.2))
+    for ((d, sc), _) in pass, doc in docs do
       if out.size ≥ window then break
-      unless q.metas.all (·.check doc) do continue
-      unless q.sites.isEmpty || q.sites.any (siteMatches · doc.url) do continue
       let desc := ((metaValue? doc "description").bind jsonText).getD ""
       let text := doc.title ++ " \u0000 " ++ (if doc.body.isEmpty then desc else doc.body)
-      let needUnits := !q.phrases.isEmpty || !q.excludedPhrases.isEmpty || groups.size ≥ 2
       let units := if needUnits then wordUnits text o.maxUnits else #[]
       let mut mult := 1.0
       if q.excludedPhrases.any (containsSeq units) then continue
       if !q.phrases.isEmpty then
         let found := q.phrases.all (containsSeq units)
-        -- 沒有內文時（--body none）無法確認片語，不排除，也不加分
-        if !found && !doc.body.isEmpty then continue
+        -- 沒有內文時（--body none）或內文太長只看了前面時，無法確認片語：不排除，也不加分
+        if !found && !doc.body.isEmpty && units.size < o.maxUnits then continue
         if found then mult := mult * (1 + o.phraseBonus)
       if groups.size ≥ 2 then
         if let some span := minSpan units groups then
@@ -423,6 +430,10 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
       out := out.push { doc := d, score := final, data := doc }
     i := i + batch.size
   let ranked := out.qsort fun a b => a.score > b.score || (a.score == b.score && a.doc < b.doc)
-  return { hits := ranked.extract 0 o.limit, matched := matched.size, relaxed }
+  -- 最後幾筆讀完整文件（含內文），摘要要用
+  let top := ranked.extract 0 o.limit
+  let full ← s.getDocs (top.map (·.doc)) true
+  let hits := (top.zip full).map fun (r, doc) => { r with data := doc }
+  return { hits, matched := matched.size, relaxed }
 
 end LeanSearch

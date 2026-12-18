@@ -12,8 +12,13 @@ meta.json            格式版本、文件數、分片數、每塊文件數、�
 docs.bin             每份文件的欄位長度（varint），排名時要用
 ids.txt              每份文件的 id（每行一個 JSON 字串），增量更新時判斷哪些文件被蓋掉
 terms/NNNN.bin       詞典與 postings，依詞的 FNV-1a 雜湊分片
-docs/NNNNN.jsonl     文件原文，每塊 `chunk` 份
+docs/NNNNN.jsonl     文件（不含內文），每塊 `chunk` 份，一行一份
+docs.off             每份文件在所屬文件塊裡的起始位元組（"LSO1" 加 UInt32 LE）
+body/NNNNN.jsonl     內文，一行一個 JSON 字串，和文件塊一一對應（`body` 為 `none` 時沒有）
+body.off             每份內文在所屬內文塊裡的起始位元組
 ```
+
+完整格式說明見 `doc/format.md`。格式 1（v0.9 以前）沒有位置檔和 `body/`，內文在文件塊裡，照樣讀得懂。
 
 `meta.json` 的 `body` 記錄內文存了多少：`full` 全文、`summary` 只留開頭一段、`none` 不留內文。
 不論哪一種，倒排索引都是用全文建的，所以搜尋結果一樣，差別只在摘要。
@@ -24,14 +29,18 @@ postings 每筆是：`文件編號差值 × 2 + 旗標`、內文次數，旗標�
 大部分 posting 只出現在內文，這樣每筆通常只要 2 個位元組。
 詞在分片內依字典順序排列。
 
-搜尋時只讀 `meta.json`、`docs.bin`，加上查詢詞所在的分片和結果所在的文件塊，
-所以不必把整個索引讀進記憶體。
+搜尋時只讀 `meta.json`、`docs.bin`、位置檔，加上查詢詞所在的分片和結果所在的文件塊，
+所以不必把整個索引讀進記憶體。條件過濾只讀文件塊；需要片語或詞距時才讀內文。
 -/
 
 namespace LeanSearch
 open Lean System
 
-def storeFormat : Nat := 1
+/-- 寫出的格式版本。1：v0.5–v0.9（內文在文件塊裡，沒有位置檔）；2：v1.0 起（`docs.off`，內文另存 `body/`）。 -/
+def storeFormat : Nat := 2
+
+/-- 讀得懂的格式版本。 -/
+def readableFormats : List Nat := [1, 2]
 
 /-- 文件原文要存多少。 -/
 inductive BodyMode where
@@ -100,11 +109,92 @@ def pad (n width : Nat) : String :=
 
 def shardPath (dir : FilePath) (i : Nat) : FilePath := dir / "terms" / s!"{pad i 4}.bin"
 def chunkPath (dir : FilePath) (i : Nat) : FilePath := dir / "docs" / s!"{pad i 5}.jsonl"
+/-- v1.0 起內文分開存：`body/NNNNN.jsonl`，一行一個 JSON 字串，順序同文件塊。 -/
+def bodyChunkPath (dir : FilePath) (i : Nat) : FilePath := dir / "body" / s!"{pad i 5}.jsonl"
 
 def shardOf (term : String) (shards : Nat) : Nat := (fnv1a term).toNat % shards
 
-/-- 依文件數挑分片數：大約每 512 份文件一個分片，最多 1024。 -/
-def defaultShards (numDocs : Nat) : Nat := max 1 (min 1024 (numDocs / 512))
+/-- 預設分片數：每片大約 2000 個詞，查一個詞只要讀幾十 KB。 -/
+def defaultShards (numTerms : Nat) : Nat := max 1 (min 4096 (numTerms / 2000))
+
+/-- 預設每個文件塊幾份文件：留全文時塊小一點，讀一份文件不用讀太多。 -/
+def BodyMode.defaultChunk : BodyMode → Nat
+  | .full => 32
+  | .summary => 128
+  | .none => 256
+
+/-- `docs.off`：每份文件在自己文件塊裡的開始位置（4 位元組，小端序）。 -/
+def encodeOffsets (offs : Array Nat) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity (8 + 4 * offs.size)
+  b := b ++ "LSO1".toUTF8
+  for o in offs do
+    let v := o.toUInt32
+    b := b.push (v &&& 0xFF).toUInt8 |>.push ((v >>> 8) &&& 0xFF).toUInt8
+      |>.push ((v >>> 16) &&& 0xFF).toUInt8 |>.push ((v >>> 24) &&& 0xFF).toUInt8
+  return b
+
+def decodeOffsets (b : ByteArray) : Option (Array Nat) := Id.run do
+  if b.size < 4 || b.extract 0 4 != "LSO1".toUTF8 || (b.size - 4) % 4 != 0 then return none
+  let n := (b.size - 4) / 4
+  let mut out := Array.mkEmpty n
+  for i in [0:n] do
+    let p := 4 + 4 * i
+    out := out.push (b[p]!.toNat ||| (b[p+1]!.toNat <<< 8) ||| (b[p+2]!.toNat <<< 16) ||| (b[p+3]!.toNat <<< 24))
+  return some out
+
+/-- 寫文件塊和 `docs.off`。`lines` 是每份文件一行 JSON。 -/
+structure ChunkWriter where
+  dir : FilePath
+  chunk : Nat
+  /-- 文件塊的路徑。 -/
+  path : FilePath → Nat → FilePath := chunkPath
+  /-- 位置檔的名字。 -/
+  offName : String := "docs.off"
+  buf : Array String := #[]
+  next : Nat := 0
+  offsets : Array Nat := #[]
+
+def ChunkWriter.flush (w : ChunkWriter) : IO ChunkWriter := do
+  if w.buf.isEmpty then return w
+  let mut offs := w.offsets
+  let mut pos := 0
+  for l in w.buf do
+    offs := offs.push pos
+    pos := pos + l.utf8ByteSize + 1
+  IO.FS.writeFile (w.path w.dir w.next) ("\n".intercalate w.buf.toList ++ "\n")
+  return { w with buf := #[], next := w.next + 1, offsets := offs }
+
+def ChunkWriter.add (w : ChunkWriter) (line : String) : IO ChunkWriter := do
+  let w := { w with buf := w.buf.push line }
+  if w.buf.size ≥ w.chunk then w.flush else return w
+
+def ChunkWriter.finish (w : ChunkWriter) : IO Unit := do
+  let w ← w.flush
+  IO.FS.writeBinFile (w.dir / w.offName) (encodeOffsets w.offsets)
+
+/-- 一份文件寫進文件庫：留內文時文件塊不含內文，內文另寫一行到 `body/`。 -/
+structure DocWriter where
+  docs : ChunkWriter
+  bodies : Option ChunkWriter
+
+def DocWriter.new (dir : FilePath) (chunk : Nat) (body : BodyMode) : IO DocWriter := do
+  IO.FS.createDirAll (dir / "docs")
+  if body == .none then return { docs := { dir, chunk }, bodies := none }
+  IO.FS.createDirAll (dir / "body")
+  return { docs := { dir, chunk }, bodies := some { dir, chunk, path := bodyChunkPath, offName := "body.off" } }
+
+/-- `d` 已經依 BodyMode 處理過。 -/
+def DocWriter.add (w : DocWriter) (d : Doc) : IO DocWriter := do
+  match w.bodies with
+  | none => return { w with docs := ← w.docs.add d.toJson.compress }
+  | some b =>
+    let docs ← w.docs.add { d with body := "" }.toJson.compress
+    let b ← b.add (Json.str d.body).compress
+    return { docs, bodies := some b }
+
+def DocWriter.finish (w : DocWriter) : IO Unit := do
+  w.docs.finish
+  if let some b := w.bodies then b.finish
 
 def encodePostings (ps : Array Posting) : ByteArray := Id.run do
   let mut b := ByteArray.empty
@@ -257,15 +347,15 @@ def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Post
 
 /-- 把記憶體內的索引寫到目錄 `dir`。目錄裡若已有舊索引（有 meta.json）會整個換掉；
 若目錄非空又不是索引，就拒絕寫入，避免蓋掉別的檔案。 -/
-def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Nat := 256)
+def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
     (body : BodyMode := .full) : IO StoreInfo := do
-  let shards := (shards.getD (defaultShards ix.numDocs)).max 1
-  let chunk := chunk.max 1
+  let shards := (shards.getD (defaultShards ix.postings.size)).max 1
+  let chunk := (chunk.getD body.defaultChunk).max 1
   if ← dir.pathExists then
     if ← (dir / "meta.json").pathExists then
-      for sub in ["terms", "docs"] do
+      for sub in ["terms", "docs", "body"] do
         if ← (dir / sub).pathExists then IO.FS.removeDirAll (dir / sub)
-      for f in ["docs.bin", "ids.txt"] do
+      for f in ["docs.bin", "ids.txt", "docs.off", "body.off"] do
         if ← (dir / f).pathExists then IO.FS.removeFile (dir / f)
       IO.FS.removeFile (dir / "meta.json")
     else if !(← dir.readDir).isEmpty then
@@ -273,10 +363,10 @@ def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chun
   IO.FS.createDirAll (dir / "terms")
   IO.FS.createDirAll (dir / "docs")
   -- 文件原文
-  let numChunks := (ix.numDocs + chunk - 1) / chunk
-  for c in [0:numChunks] do
-    let lines := (ix.docs.extract (c * chunk) ((c + 1) * chunk)).map (fun d => (body.apply d).toJson.compress)
-    IO.FS.writeFile (chunkPath dir c) ("\n".intercalate lines.toList ++ "\n")
+  let mut w ← DocWriter.new dir chunk body
+  for d in ix.docs do
+    w ← w.add (body.apply d)
+  w.finish
   writeSegmentRest dir ix.postings ix.docLen (ix.docs.map (·.id)) shards chunk body
 
 /-- 從磁碟開啟的索引。只載入文件長度，其他部分搜尋時才讀。 -/
@@ -284,6 +374,10 @@ structure DiskIndex where
   dir : FilePath
   info : StoreInfo
   docLen : Array FieldCounts
+  /-- 每份文件在文件塊裡的位置；舊版索引沒有 `docs.off` 時是空的。 -/
+  offsets : Array Nat := #[]
+  /-- 內文分開存（`body/`）時，每份內文在內文塊裡的位置。v0.9 以前的索引內文在文件塊裡，這裡是 none。 -/
+  bodyOffsets : Option (Array Nat) := none
 
 namespace DiskIndex
 
@@ -291,11 +385,22 @@ def openDir (dir : FilePath) : IO DiskIndex := do
   let metaPath := dir / "meta.json"
   unless ← metaPath.pathExists do throw <| IO.userError s!"{dir} 裡沒有 meta.json，不是索引目錄"
   let info ← IO.ofExcept (Json.parse (← IO.FS.readFile metaPath) >>= StoreInfo.fromJson?)
-  if info.format != storeFormat then
-    throw <| IO.userError s!"索引格式 {info.format} 不支援（這版讀 {storeFormat}）"
+  unless readableFormats.contains info.format do
+    throw <| IO.userError s!"索引格式 {info.format} 不支援（這版讀 {readableFormats}）"
   let docLen ← IO.ofExcept (decodeDocLens (← IO.FS.readBinFile (dir / "docs.bin")))
   if docLen.size != info.numDocs then throw <| IO.userError "docs.bin 和 meta.json 的文件數不一致"
-  return { dir, info, docLen }
+  let offPath := dir / "docs.off"
+  let offsets ← if ← offPath.pathExists then
+      pure (((decodeOffsets (← IO.FS.readBinFile offPath)).filter (·.size == info.numDocs)).getD #[])
+    else pure #[]
+  let bodyOffPath := dir / "body.off"
+  let bodyOffsets ← if ← bodyOffPath.pathExists then
+      match decodeOffsets (← IO.FS.readBinFile bodyOffPath) with
+      | some o => if o.size == info.numDocs then pure (some o)
+                  else throw <| IO.userError "body.off 和 meta.json 的文件數不一致"
+      | none => throw <| IO.userError "body.off 格式錯誤"
+    else pure none
+  return { dir, info, docLen, offsets, bodyOffsets }
 
 def numDocs (ix : DiskIndex) : Nat := ix.info.numDocs
 
@@ -336,21 +441,51 @@ def search (ix : DiskIndex) (query : String) (limit : Nat := 10) (w : Weights :=
   let tps ← ix.postingsFor (uniqueTokens query)
   return rank ix.info.stats (fun i => ix.docLen[i]!) tps limit w p
 
-/-- 讀多份文件，同一塊只讀一次。 -/
-def getDocs (ix : DiskIndex) (ids : Array Nat) : IO (Array Doc) := do
-  let mut cache : Std.HashMap Nat (Array String) := {}
+/-- 位元組陣列裡每一行的開始位置。 -/
+def lineStarts (b : ByteArray) : Array Nat := Id.run do
+  let mut out := #[0]
+  for i in [0:b.size] do
+    if b[i]! == 10 && i + 1 < b.size then out := out.push (i + 1)
+  return out
+
+/-- 從文件塊讀第 `k` 行。 -/
+private def lineAt (data : ByteArray) (starts : Array Nat) (k : Nat) : Option String :=
+  let a := starts[k]?.getD data.size
+  let b := (starts[k + 1]?.map (· - 1)).getD
+    (if data.size > 0 && data[data.size - 1]! == 10 then data.size - 1 else data.size)
+  String.fromUTF8? (data.extract a b)
+
+/-- 讀多份文件，同一塊只讀一次；有位置檔時只解析需要的那幾行。
+`body := false` 時不讀內文（內文分開存的索引才省得到）。 -/
+def getDocs (ix : DiskIndex) (ids : Array Nat) (body : Bool := true) : IO (Array Doc) := do
+  let mut cache : Std.HashMap Nat (ByteArray × Array Nat) := {}
+  let mut bcache : Std.HashMap Nat (ByteArray × Array Nat) := {}
   let mut out := #[]
   for i in ids do
     if i ≥ ix.numDocs then throw <| IO.userError s!"文件編號 {i} 超出範圍"
     let c := i / ix.info.chunk
-    let lines ← match cache[c]? with
-      | some ls => pure ls
+    let k := i % ix.info.chunk
+    let (data, starts) ← match cache[c]? with
+      | some v => pure v
       | none => do
-        let ls := ((← IO.FS.readFile (chunkPath ix.dir c)).splitOn "\n").toArray
-        cache := cache.insert c ls
-        pure ls
-    let line := lines[i % ix.info.chunk]?.getD ""
-    out := out.push (← IO.ofExcept (Json.parse line >>= Doc.fromJson?))
+        let data ← IO.FS.readBinFile (chunkPath ix.dir c)
+        let starts := if ix.offsets.isEmpty then lineStarts data
+          else ix.offsets.extract (c * ix.info.chunk) ((c + 1) * ix.info.chunk)
+        cache := cache.insert c (data, starts)
+        pure (data, starts)
+    let some line := lineAt data starts k | throw <| IO.userError s!"文件塊 {c} 不是 UTF-8"
+    let mut d ← IO.ofExcept (Json.parse line >>= Doc.fromJson?)
+    if body then
+      if let some boffs := ix.bodyOffsets then
+        let (bdata, bstarts) ← match bcache[c]? with
+          | some v => pure v
+          | none => do
+            let v := (← IO.FS.readBinFile (bodyChunkPath ix.dir c), boffs.extract (c * ix.info.chunk) ((c + 1) * ix.info.chunk))
+            bcache := bcache.insert c v
+            pure v
+        let some bl := lineAt bdata bstarts k | throw <| IO.userError s!"內文塊 {c} 不是 UTF-8"
+        d := { d with body := ← IO.ofExcept (Json.parse bl >>= fromJson?) }
+    out := out.push d
   return out
 
 def getDoc (ix : DiskIndex) (i : Nat) : IO Doc := do

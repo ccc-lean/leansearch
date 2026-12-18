@@ -80,9 +80,9 @@ def writeManifest (dir : FilePath) (m : Manifest) : IO Unit := do
 
 /-- 刪掉舊版索引放在根目錄的檔案。 -/
 def removeRootSegment (dir : FilePath) : IO Unit := do
-  for sub in ["terms", "docs"] do
+  for sub in ["terms", "docs", "body"] do
     if ← (dir / sub).pathExists then IO.FS.removeDirAll (dir / sub)
-  for f in ["meta.json", "docs.bin", "ids.txt"] do
+  for f in ["meta.json", "docs.bin", "ids.txt", "docs.off", "body.off"] do
     if ← (dir / f).pathExists then IO.FS.removeFile (dir / f)
 
 /-- 清空索引目錄，只刪 leansearch 自己的檔案；目錄不是索引又不是空的就拒絕。 -/
@@ -100,7 +100,7 @@ def clearIndexDir (dir : FilePath) : IO Unit := do
     throw <| IO.userError s!"{dir} 不是空目錄，也不是 leansearch 索引，不寫入"
 
 /-- 建一個全新的索引（一個分段），舊的索引整個換掉。 -/
-def createIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Nat := 256)
+def createIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Option Nat := none)
     (body : BodyMode := .full) : IO StoreInfo := do
   clearIndexDir dir
   let name := segName 1
@@ -111,7 +111,7 @@ def createIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chu
 /-- 加一個分段：`ix` 裡的文件蓋掉舊的同 id 文件，`deletes` 刪掉舊文件。
 目錄還不是索引時就建新的。回傳新分段的資訊（只刪不加時是 `none`）。 -/
 def addSegment (ix : Index) (dir : FilePath) (deletes : Array String := #[])
-    (shards : Option Nat := none) (chunk : Nat := 256) (body : BodyMode := .full) :
+    (shards : Option Nat := none) (chunk : Option Nat := none) (body : BodyMode := .full) :
     IO (Option StoreInfo) := do
   unless ← isIndexDir dir do
     if !deletes.isEmpty && ix.numDocs == 0 then
@@ -213,7 +213,7 @@ def locate (mi : MultiIndex) (g : Nat) : Option (Nat × Nat) := Id.run do
     if s.base ≤ g && g < s.base + s.disk.numDocs then return some (k, g - s.base)
   return none
 
-def getDocs (mi : MultiIndex) (ids : Array Nat) : IO (Array Doc) := do
+def getDocs (mi : MultiIndex) (ids : Array Nat) (body : Bool := true) : IO (Array Doc) := do
   -- 依分段分組讀，同一塊文件只讀一次
   let mut groups : Std.HashMap Nat (Array (Nat × Nat)) := {}
   for g in ids, pos in [0:ids.size] do
@@ -222,7 +222,7 @@ def getDocs (mi : MultiIndex) (ids : Array Nat) : IO (Array Doc) := do
   let mut out : Array Doc := Array.replicate ids.size default
   for (k, items) in groups do
     let some seg := mi.segs[k]? | continue
-    let docs ← seg.disk.getDocs (items.map (·.2))
+    let docs ← seg.disk.getDocs (items.map (·.2)) body
     for (pos, _) in items, d in docs do
       out := out.set! pos d
   return out
@@ -247,8 +247,7 @@ end MultiIndex
 def compactIndex (dir : FilePath) (shards : Option Nat := none) : IO StoreInfo := do
   let mi ← MultiIndex.openDir dir
   let body := mi.body
-  let chunk := (mi.segs[0]?.map (·.disk.info.chunk)).getD 256
-  let shards := (shards.getD (defaultShards mi.numDocs)).max 1
+  let chunk := body.defaultChunk
   let name := segName mi.manifest.next
   let out := dir / name
   if ← out.pathExists then IO.FS.removeDirAll out
@@ -265,29 +264,22 @@ def compactIndex (dir : FilePath) (shards : Option Nat := none) : IO StoreInfo :
       else a := a.push none
     newNum := newNum.push a
   -- 文件塊、長度、id
-  let mut buf : Array String := #[]
-  let mut chunkNo := 0
+  let mut w ← DocWriter.new out chunk body
   let mut lens : Array FieldCounts := #[]
   let mut ids : Array String := #[]
   for s in mi.segs do
     let numChunks := (s.disk.numDocs + s.disk.info.chunk - 1) / s.disk.info.chunk
-    let mut i := 0
     for c in [0:numChunks] do
-      let lines := ((← IO.FS.readFile (chunkPath s.disk.dir c)).splitOn "\n").filter (!·.isEmpty)
-      for line in lines do
-        if s.isLive i then
-          let d ← IO.ofExcept (Json.parse line >>= Doc.fromJson?)
-          let line := if s.disk.info.body == body then line else (body.apply d).toJson.compress
-          buf := buf.push line
-          ids := ids.push d.id
-          lens := lens.push s.disk.docLen[i]!
-          if buf.size == chunk then
-            IO.FS.writeFile (chunkPath out chunkNo) ("\n".intercalate buf.toList ++ "\n")
-            chunkNo := chunkNo + 1
-            buf := #[]
-        i := i + 1
-  if !buf.isEmpty then
-    IO.FS.writeFile (chunkPath out chunkNo) ("\n".intercalate buf.toList ++ "\n")
+      let lo := c * s.disk.info.chunk
+      let hi := min s.disk.numDocs (lo + s.disk.info.chunk)
+      let live := (Array.range (hi - lo)).map (· + lo) |>.filter s.isLive
+      if live.isEmpty then continue
+      let docs ← s.disk.getDocs live
+      for d in docs, i in live do
+        w ← w.add (body.apply d)
+        ids := ids.push d.id
+        lens := lens.push s.disk.docLen[i]!
+  w.finish
   -- postings
   let mut post : Std.HashMap String (Array Posting) := {}
   for s in mi.segs, k in [0:mi.segs.size] do
@@ -298,6 +290,7 @@ def compactIndex (dir : FilePath) (shards : Option Nat := none) : IO StoreInfo :
         let mapped := ps.filterMap fun p => (nn[p.doc]?.join).map fun d => { p with doc := d }
         if !mapped.isEmpty then
           post := post.alter t fun old => some ((old.getD #[]) ++ mapped)
+  let shards := (shards.getD (defaultShards post.size)).max 1
   let info ← writeSegmentRest out post lens ids shards chunk body
   -- 先換 index.json，再刪舊分段
   writeManifest dir { segments := #[{ name }], next := mi.manifest.next + 1 }
