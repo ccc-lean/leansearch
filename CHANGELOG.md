@@ -1,5 +1,16 @@
 # 變更紀錄
 
+## v0.9.0 (2026-12-18)
+
+HTTP 搜尋 API。
+
+- `serve -i 索引 [--port 8080] [--host 127.0.0.1]`：純 Lean 的 HTTP 伺服器（用 Lean 內建的 libuv TCP），每個連線一個執行緒。
+- 路徑：`/search`（JSON，支援 `n`、`offset`、`mode`、`boost`）、`/doc?id=`、`/export`（JSONL）、`/stats`、`/health`，`/` 是不用 JavaScript 的搜尋頁。
+- 索引目錄更新後自動重新開啟，不用重開伺服器。
+- `export -i 索引 [-o 檔] [--max N] [--boost stars] [查詢]`：匯出 `leansearch-export/1` 格式的精簡 JSONL，給 rupm 之類的網站用。
+- 只有條件沒有詞的查詢（例如 `lean:4 --boost stars`）會看過所有候選再排序。
+- API 文件：`doc/api.md`。
+
 ## v0.8.0 (2026-12-18)
 
 查詢語法與排名。

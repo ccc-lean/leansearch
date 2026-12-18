@@ -74,7 +74,7 @@
 - 查詢語法：`AND`、`OR`、`-排除`、`"片語"`、`欄位:詞`（如 `title:`、`tag:`）。
 - 片語與詞距加分；GitHub stars 等先驗分數。
 
-### v0.9 HTTP 搜尋 API
+### v0.9 HTTP 搜尋 API ✅
 - 小型 HTTP 伺服器，`/search?q=` 回傳 JSON。
 - 匯出格式可餵給 rupm 網站。
 

@@ -30,6 +30,10 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
                                               有 --state 時可中斷後接著爬
   leansearch refresh <pages.jsonl…> -o <changed.jsonl> [--deleted <刪除清單.txt>] [--delay 毫秒] [--max N] [--quiet]
                                               用條件請求重新檢查爬過的頁面，輸出有變的、列出不見的
+  leansearch serve -i <索引目錄> [--port 8080] [--host 127.0.0.1] [--quiet]
+                                              HTTP 搜尋 API：/search?q=、/doc?id=、/export?q=、/stats，/ 是搜尋頁
+  leansearch export -i <索引目錄> [-o 輸出.jsonl] [--max N] [--boost stars] [查詢…]
+                                              匯出網站用的精簡 JSONL（查詢空白就匯出全部）
   leansearch tokenize <文字…>                 顯示分詞結果
   leansearch version
 "
@@ -40,7 +44,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost", "--port", "--host"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -70,13 +74,6 @@ def loadDocs (paths : Array String) : IO (Array Doc) := do
     docs := docs ++ ds
   return dedupById docs
 
-/-- 有內文就從內文取摘要；沒有內文（--body none）就用 meta 裡的 description。 -/
-def docSnippet (d : Doc) (query : String) : String :=
-  if d.body.isEmpty then
-    match d.extra.getObjValAs? String "description" with
-    | .ok s => snippet s query
-    | .error _ => ""
-  else snippet d.body query
 
 def printHits (query : String) (q : Query) (r : SearchResult) (json : Bool) : IO Unit := do
   let hl := if q.highlight.isEmpty then query else q.highlight
@@ -96,27 +93,6 @@ def printHits (query : String) (q : Query) (r : SearchResult) (json : Bool) : IO
       unless d.url.isEmpty do IO.println s!"   {d.url}"
       let sn := docSnippet d hl
       unless sn.isEmpty do IO.println s!"   {sn}"
-
-/-- `--boost stars` 或 `--boost stars=0.5,forks=0.2`。 -/
-def parseBoosts (s : String) : Except String (Array (String × Float)) := do
-  let mut out := #[]
-  for part in s.splitOn "," do
-    let part := part.trimAscii.toString
-    if part.isEmpty then continue
-    match part.splitOn "=" with
-    | [k] => out := out.push (k, 1.0)
-    | [k, v] =>
-      let w ← match v.splitOn "." with
-        | [a] => match a.toNat? with
-          | some n => pure n.toFloat
-          | none => throw s!"--boost 的權重不是數字：{v}"
-        | [a, b] => match (if a.isEmpty then some 0 else a.toNat?), b.toNat? with
-          | some x, some y => pure (x.toFloat + y.toFloat / (10 : Float) ^ b.length.toFloat)
-          | _, _ => throw s!"--boost 的權重不是數字：{v}"
-        | _ => throw s!"--boost 的權重不是數字：{v}"
-      out := out.push (k, w)
-    | _ => throw s!"--boost 寫法不對：{part}"
-  return out
 
 def loadFilter (path : String) : IO DocFilter := do
   IO.ofExcept (Json.parse (← IO.FS.readFile path) >>= DocFilter.fromConfigJson?)
@@ -202,7 +178,7 @@ def cmdSearch (a : Args) : IO UInt32 := do
   let limit := (← IO.ofExcept (a.nat "-n")).getD 10
   let json := a.has "--json"
   let boosts ← match a.opts["--boost"]? with
-    | some b => IO.ofExcept (parseBoosts b)
+    | some b => IO.ofExcept (parseBoostList b)
     | none => pure #[]
   let mode := if a.has "--or" then MatchMode.any else if a.has "--and" then .all else .auto
   let opts : SearchOptions := { limit, mode, boosts }
@@ -391,6 +367,60 @@ def cmdGithub (a : Args) : IO UInt32 := do
   IO.eprintln (s!"完成：搜尋 {fin.searches} 次，收錄 {fin.emitted} 個 repo，略過 {fin.skipped} 個" ++ rest)
   return 0
 
+/-- 開啟索引目錄或 JSONL 檔，做成伺服器用的 `Engine`。 -/
+def openEngine (a : Args) : IO Engine := do
+  match a.opts["-i"]? with
+  | some dir => Engine.ofMulti (← MultiIndex.openDir dir)
+  | none =>
+    let some path := a.pos[0]? | throw <| IO.userError "請用 -i 指定索引目錄，或給 JSONL 檔"
+    return Engine.ofIndex (Index.build (← loadDocs #[path]))
+
+/-- 索引的版本戳記：`index.json`（或舊版的 `meta.json`）的修改時間。 -/
+def indexStamp (dir : System.FilePath) : IO String := do
+  for f in ["index.json", "meta.json"] do
+    if ← (dir / f).pathExists then
+      let m ← (dir / f).metadata
+      return s!"{m.modified.sec}.{m.modified.nsec}"
+  return ""
+
+def cmdServe (a : Args) : IO UInt32 := do
+  let port := (← IO.ofExcept (a.nat "--port")).getD 8080
+  let host := a.opts["--host"]?.getD "127.0.0.1"
+  let quiet := a.has "--quiet"
+  let eng ← openEngine a
+  let ref ← IO.mkRef (eng, ← match a.opts["-i"]? with
+    | some d => indexStamp d
+    | none => pure "")
+  -- 索引目錄有變（例如 --add、compact）就重新開啟
+  let getEngine : IO Engine := do
+    let (e, stamp) ← ref.get
+    let some dir := a.opts["-i"]? | return e
+    let now ← indexStamp dir
+    if now == stamp then return e
+    let e' ← Engine.ofMulti (← MultiIndex.openDir dir)
+    ref.set (e', now)
+    unless quiet do IO.eprintln s!"索引有更新，重新開啟：{e'.numDocs} 份文件"
+    return e'
+  runServer getEngine { host, port, log := !quiet } do
+    IO.eprintln s!"leansearch {LeanSearch.version}：http://{host}:{port}/ （{eng.numDocs} 份文件）"
+  return 0
+
+def cmdExport (a : Args) : IO UInt32 := do
+  let maxN := (← IO.ofExcept (a.nat "--max")).getD 1000000
+  let boosts ← match a.opts["--boost"]? with
+    | some b => IO.ofExcept (parseBoostList b)
+    | none => pure #[]
+  let eng ← openEngine a
+  let words := if a.opts["-i"]?.isSome then a.pos else a.pos.extract 1 a.pos.size
+  let recs ← exportDocs eng (" ".intercalate words.toList) maxN boosts
+  let body := String.join (recs.toList.map (·.compress ++ "\n"))
+  match a.opts["-o"]? with
+  | some out =>
+    IO.FS.writeFile out body
+    IO.eprintln s!"匯出 {recs.size} 筆到 {out}"
+  | none => IO.print body
+  return 0
+
 def run (cmd : String) (rest : List String) : IO UInt32 := do
   let a ← IO.ofExcept (parseArgs rest)
   match cmd with
@@ -405,6 +435,8 @@ def run (cmd : String) (rest : List String) : IO UInt32 := do
   | "compact" => cmdCompact a
   | "refresh" => cmdRefresh a
   | "filter" => cmdFilter a
+  | "serve" => cmdServe a
+  | "export" => cmdExport a
   | _ => IO.eprint usage; return 2
 
 def main (args : List String) : IO UInt32 := do

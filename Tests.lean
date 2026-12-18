@@ -895,7 +895,100 @@ def testQuery : TestM Unit := do
   checkEq "phrase no body" (sortIds (← qIds nb "\"proof assistant\"")) #["a", "b"]
   IO.FS.removeDirAll base
 
+def getResp (e : Engine) (target : String) : IO HttpResponse := do
+  match parseRequest s!"GET {target} HTTP/1.1\r\nHost: x" with
+  | .ok r => handle e r
+  | .error m => throw <| IO.userError m
+
+def jsonOf (r : HttpResponse) : Json := (Json.parse r.body).toOption.getD Json.null
+
+open Std.Internal.UV Std.Net in
+def rawHttp (port : Nat) (req : String) : IO String := do
+  let c ← TCP.Socket.new
+  let await {α} [Nonempty α] (p : IO.Promise (Except IO.Error α)) : IO α := do IO.ofExcept (← IO.wait p.result!)
+  await (← c.connect (.v4 { addr := IPv4Addr.ofParts 127 0 0 1, port := port.toUInt16 }))
+  await (← c.send #[req.toUTF8])
+  let mut buf : ByteArray := .empty
+  repeat
+    match ← await (← c.recv? 65536) with
+    | some b => buf := buf ++ b
+    | none => break
+  c.close
+  return (String.fromUTF8? buf).getD ""
+
+def testServer : TestM Unit := do
+  checkEq "form decode" (formDecode "a+b%20c%E6%90%9C") "a b c搜"
+  checkEq "params" (parseParams "q=lean+4&n=3&x&q2=a%3Db") #[("q", "lean 4"), ("n", "3"), ("x", ""), ("q2", "a=b")]
+  match parseRequest "GET /search?q=x HTTP/1.1\r\nHost: a\r\nUser-Agent: t:1" with
+  | .ok r =>
+    checkEq "req path" r.path "/search"
+    checkEq "req param" (r.param? "q") (some "x")
+    checkEq "req header" r.headers #[("host", "a"), ("user-agent", "t:1")]
+  | .error m => check "req parse" false m
+  check "req bad" (parseRequest "GARBAGE").toOption.isNone
+  check "req bad version" (parseRequest "GET / FTP/1.0").toOption.isNone
+  checkEq "html escape" (htmlEscape "<a href=\"x\">&'") "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+  checkEq "mark" (markSnippet "【a】<b>") "<mark>a</mark>&lt;b&gt;"
+  checkEq "boost list" (parseBoostList "stars=0.5,forks").toOption (some #[("stars", 0.5), ("forks", 1.0)])
+  check "boost bad" (parseBoostList "stars=x").toOption.isNone
+  let rendered := String.fromUTF8! ((errorResponse 404 "no").render)
+  check "render status" (rendered.startsWith "HTTP/1.1 404 Not Found\r\n")
+  check "render length" ((rendered.splitOn "Content-Length: 15\r\n").length == 2) rendered
+  check "render head" !((String.fromUTF8! ((errorResponse 404 "no").render true)).contains '{')
+  let e := Engine.ofIndex (Index.build qDocs)
+  let r ← getResp e "/health"
+  checkEq "health" r.body "ok\n"
+  let r ← getResp e "/search?q=proof+assistant&n=1"
+  let j := jsonOf r
+  checkEq "search status" r.status 200
+  checkEq "search total" (j.getObjValAs? Nat "total").toOption (some 2)
+  checkEq "search count" (j.getObjValAs? Nat "count").toOption (some 1)
+  checkEq "search first" ((j.getObjValD "hits").getArrVal? 0 |>.toOption.bind (·.getObjValAs? String "id" |>.toOption)) (some "a")
+  let r ← getResp e "/search?q=proof+assistant&n=1&offset=1"
+  checkEq "search offset" (((jsonOf r).getObjValD "hits").getArrVal? 0 |>.toOption.bind (·.getObjValAs? String "id" |>.toOption)) (some "b")
+  let r ← getResp e "/search?q=%22%E5%AE%9A%E7%90%86%E8%AD%89%E6%98%8E%22"
+  checkEq "search cjk phrase" ((jsonOf r).getObjValAs? Nat "count").toOption (some 1)
+  checkEq "search no q" (← getResp e "/search").status 400
+  checkEq "search bad n" (← getResp e "/search?q=a&n=x").status 400
+  checkEq "search bad mode" (← getResp e "/search?q=a&mode=xor").status 400
+  let r ← getResp e "/search?q=tactic+coq&mode=and"
+  checkEq "search mode and" ((jsonOf r).getObjValAs? Nat "count").toOption (some 0)
+  let r ← getResp e "/doc?id=c"
+  checkEq "doc" ((jsonOf r).getObjValAs? String "title").toOption (some "Tactic guide")
+  checkEq "doc missing" (← getResp e "/doc?id=zz").status 404
+  checkEq "doc no id" (← getResp e "/doc").status 400
+  checkEq "stats" ((jsonOf (← getResp e "/stats")).getObjValAs? Nat "numDocs").toOption (some 5)
+  checkEq "404" (← getResp e "/nope").status 404
+  match parseRequest "POST /search HTTP/1.1" with
+  | .ok req => checkEq "405" (← handle e req).status 405
+  | .error _ => check "405 parse" false
+  let r ← getResp e "/export?boost=stars&max=3"
+  let lines := (r.body.splitOn "\n").filter (!·.isEmpty)
+  checkEq "export count" lines.length 3
+  checkEq "export order" (lines.map fun l => ((Json.parse l).toOption.bind (·.getObjValAs? String "id" |>.toOption)).getD "") ["d", "a", "e"]
+  let r ← getResp e "/export?q=lean:4"
+  let first := (Json.parse ((r.body.splitOn "\n").headD "")).toOption.getD Json.null
+  checkEq "export fields" (first.getObjValAs? String "lean").toOption (some "4")
+  check "export no body" (first.getObjVal? "body").toOption.isNone
+  let r ← getResp e "/?q=%3Cscript%3E"
+  check "html escaped" ((r.body.splitOn "<script>").length == 1) r.body
+  let r ← getResp e "/?q=lean"
+  check "html hits" ((r.body.splitOn "<li>").length > 1)
+  checkEq "html home" (← getResp e "/").status 200
+  -- 真的開一個埠
+  let port := 18000 + ((← IO.monoMsNow) % 1000)
+  let ready ← IO.Promise.new
+  let _ ← IO.asTask (runServer (pure e) { port, log := false, maxConns := some 3 } (ready.resolve ())) (prio := .dedicated)
+  let _ ← IO.wait ready.result!
+  let out ← rawHttp port "GET /search?q=tactic HTTP/1.1\r\nHost: x\r\n\r\n"
+  check "socket status" (out.startsWith "HTTP/1.1 200 OK") out
+  check "socket body" ((out.splitOn "\"id\":\"c\"").length == 2) out
+  let out ← rawHttp port "HEAD /health HTTP/1.1\r\n\r\n"
+  check "socket head" (out.startsWith "HTTP/1.1 200" && !out.endsWith "ok\n") out
+  let out ← rawHttp port "nonsense\r\n\r\n"
+  check "socket bad" (out.startsWith "HTTP/1.1 400") out
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

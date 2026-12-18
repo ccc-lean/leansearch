@@ -15,7 +15,8 @@ import LeanSearch.Segments
 import LeanSearch.Refresh
 import LeanSearch.GitHub
 import LeanSearch.Query
+import LeanSearch.Server
 
 namespace LeanSearch
-def version : String := "0.8.0"
+def version : String := "0.9.0"
 end LeanSearch

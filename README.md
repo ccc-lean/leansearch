@@ -179,6 +179,19 @@ leansearch search -i idx 'lean:4' --boost stars             # 只有條件：依
 片語和詞距要看內文；`--body none` 的索引只能看標題和 `meta.description`，片語找不到時不排除也不加分。
 `>` `<` 在 shell 裡要加引號。1,255 個 repo 的索引上一次查詢約 0.06–0.5 秒（含開索引）。
 
+### HTTP 搜尋 API
+
+```sh
+leansearch serve -i idx --port 8080
+curl 'http://127.0.0.1:8080/search?q=sat+solver&n=5&boost=stars=0.3'
+curl 'http://127.0.0.1:8080/doc?id=github:leanprover/lean4'
+curl 'http://127.0.0.1:8080/export?q=lean:4&max=100&boost=stars'   # 給 rupm 的 JSONL
+leansearch export -i idx -o packages.jsonl --boost stars           # 同上，命令列版
+```
+
+瀏覽器打開 `http://127.0.0.1:8080/` 就是搜尋頁。索引用 `--add` 更新後，伺服器下一個請求會自動換新。
+路徑、參數和匯出格式見 [`doc/api.md`](doc/api.md)。
+
 也可以不建索引，直接搜 JSONL（小資料用）：
 
 ```sh
@@ -210,6 +223,7 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/Segments.lean` | 分段索引：新增分段、刪除、跨分段搜尋、合併 |
 | `LeanSearch/Refresh.lean` | 用條件請求重新檢查爬過的頁面 |
 | `LeanSearch/Query.lean` | 查詢語法、條件過濾、片語與詞距加分、meta 加權 |
+| `LeanSearch/Server.lean` | HTTP 伺服器（libuv TCP）、`/search` `/doc` `/export` `/stats`、匯出格式 |
 | `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |

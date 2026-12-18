@@ -3,6 +3,7 @@ import LeanSearch.Index
 import LeanSearch.Glob
 import LeanSearch.Url
 import LeanSearch.Segments
+import LeanSearch.Snippet
 
 /-!
 # 查詢語法與排名
@@ -218,6 +219,14 @@ def siteMatches (site url : String) : Bool :=
   | none => false
   | some u => u.host == site || u.host.endsWith ("." ++ site)
 
+/-- 有內文就從內文取摘要；沒有內文（--body none）就用 meta 裡的 description。 -/
+def docSnippet (d : Doc) (query : String) (width : Nat := 160) : String :=
+  if d.body.isEmpty then
+    match d.extra.getObjValAs? String "description" with
+    | .ok s => snippet s query width
+    | .error _ => ""
+  else snippet d.body query width
+
 /-! ## 片語與詞距 -/
 
 /-- `needle` 是否連續出現在 `hay` 裡。 -/
@@ -376,7 +385,8 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
     return (d, sc)
   let sorted := scored.qsort fun a b => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1)
   -- 第二輪：讀文件，檢查 meta / site / 片語，加上片語、詞距、meta 加權
-  let window := max o.window o.limit
+  -- 只有條件沒有詞時，排序全靠第二輪，所以每份候選都要看
+  let window := if toks.isEmpty then sorted.size else max o.window o.limit
   let groups : Array (Std.HashSet String) :=
     (q.clauses.map fun c => Std.HashSet.ofArray (c.filterMap fun g => (wordUnits (" ".intercalate g.toList))[0]?)) ++
     (q.required.map fun g => Std.HashSet.ofArray ((wordUnits (" ".intercalate g.toList)).extract 0 1))
