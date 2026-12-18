@@ -80,7 +80,7 @@ def writeManifest (dir : FilePath) (m : Manifest) : IO Unit := do
 
 /-- 刪掉舊版索引放在根目錄的檔案。 -/
 def removeRootSegment (dir : FilePath) : IO Unit := do
-  for sub in ["terms", "docs", "body"] do
+  for sub in ["terms", "docs", "body", "cols"] do
     if ← (dir / sub).pathExists then IO.FS.removeDirAll (dir / sub)
   for f in ["meta.json", "docs.bin", "ids.txt", "docs.off", "body.off"] do
     if ← (dir / f).pathExists then IO.FS.removeFile (dir / f)
@@ -236,6 +236,16 @@ def getDocs (mi : MultiIndex) (ids : Array Nat) (body : Bool := true) : IO (Arra
     for (pos, _) in items, d in docs do
       out := out.set! pos d
   return out
+
+/-- 一個 meta 鍵（`none` 是 url）的欄位，用全域文件編號查。有分段沒有欄位檔時是 `none`。 -/
+def column (mi : MultiIndex) (key : Option String) : IO (Option (Nat → MetaCell)) := do
+  let mut cols : Array (Array MetaCell) := #[]
+  for s in mi.segs do
+    let some c ← s.disk.column key | return none
+    cols := cols.push c
+  return some fun g => match mi.locate g with
+    | some (k, l) => (cols[k]?.bind (·[l]?)).getD .unknown
+    | none => .unknown
 
 /-- 所有分段的總 postings 數（含已刪除的）。 -/
 def countPostings (mi : MultiIndex) : IO Nat :=

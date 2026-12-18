@@ -197,8 +197,9 @@ def metaValue? (d : Doc) (key : String) : Option Json :=
   | .ok v => some v
   | .error _ => none
 
-def MetaCond.check (c : MetaCond) (d : Doc) : Bool :=
-  match metaValue? d c.key with
+/-- 用 meta 鍵的值（沒有這個鍵時是 `none`）判斷條件。 -/
+def MetaCond.checkVal (c : MetaCond) (v : Option Json) : Bool :=
+  match v with
   | none => false
   | some v =>
     match c.op, jsonNum v, parseFloat? c.value with
@@ -213,6 +214,9 @@ def MetaCond.check (c : MetaCond) (d : Doc) : Bool :=
         | .arr xs => xs.any fun x => (jsonText x).any fun s => globMatch c.value.toLower s.toLower
         | _ => false
     | _, _, _ => false
+
+def MetaCond.check (c : MetaCond) (d : Doc) : Bool :=
+  c.checkVal (metaValue? d c.key)
 
 def siteMatches (site url : String) : Bool :=
   match Url.parse? url with
@@ -293,6 +297,8 @@ structure Searcher where
   getDocs : Array Nat → Bool → IO (Array Doc)
   /-- 所有有效文件（只有條件、沒有詞的查詢用）。 -/
   allDocs : IO (Array Nat)
+  /-- meta 鍵（`none` 是 url）的欄位；沒有欄位檔時是 `none`，照舊讀文件。 -/
+  column : Option String → IO (Option (Nat → MetaCell)) := fun _ => pure none
 
 def Searcher.ofIndex (ix : Index) : Searcher where
   stats := ix.stats
@@ -308,6 +314,7 @@ def MultiIndex.searcher (mi : MultiIndex) : Searcher where
   getDocs := fun ids body => mi.getDocs ids body
   allDocs := return mi.segs.foldl (fun acc s =>
     acc ++ ((Array.range s.disk.numDocs).filter s.isLive).map (· + s.base)) #[]
+  column := mi.column
 
 inductive MatchMode where
   /-- 每個子句都要符合。 -/
@@ -425,18 +432,63 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
       for u in grp do
         if let some j := targetIdx[u]? then g := g.modify j (·.push gi)
     return g
+  -- meta 欄位檔：有 meta、site 條件或只有條件時，先用欄位判斷，存不下的值才讀文件
+  let useCols := toks.isEmpty || !q.metas.isEmpty || !q.sites.isEmpty
+  let colKeys : Array String := (q.metas.map (·.key) ++ o.boosts.map (·.1)).foldl
+    (fun a k => if a.contains k then a else a.push k) #[]
+  let cols? : Option (Array (Nat → MetaCell) × Option (Nat → MetaCell)) ← if useCols then do
+      let mut cs := #[]
+      let mut ok := true
+      for k in colKeys do
+        match ← s.column (some k) with
+        | some c => cs := cs.push c
+        | none => ok := false; break
+      if !ok then pure none
+      else if q.sites.isEmpty then pure (some (cs, none))
+      else match ← s.column none with
+        | some u => pure (some (cs, some u))
+        | none => pure none
+    else pure none
+  let keyIdx : Std.HashMap String Nat := Std.HashMap.ofList (colKeys.toList.zip (List.range colKeys.size))
+  -- 欄位判斷不了（沒有欄位檔，或值沒存）時要讀文件
+  let needDoc (d : Nat) : Bool := match cols? with
+    | none => true
+    | some (cs, u) => cs.any (fun c => c d matches .unknown) || u.any (fun f => f d matches .unknown)
+  -- 讀了文件就看文件，沒讀就看欄位
+  let metaOf (d : Nat) (doc : Option Doc) (k : String) : Option Json :=
+    match doc, cols? with
+    | some x, _ => metaValue? x k
+    | none, some (cs, _) => match (keyIdx[k]?.bind (cs[·]?)) with
+      | some c => match c d with
+        | .val j => some j
+        | _ => none
+      | none => none
+    | none, none => none
+  let urlOf (d : Nat) (doc : Option Doc) : String :=
+    match doc, cols? with
+    | some x, _ => x.url
+    | none, some (_, some u) => match u d with
+      | .val (.str s) => s
+      | _ => ""
+    | _, _ => ""
   let mut out : Array Result := #[]
   let mut i := 0
   while i < sorted.size && out.size < window do
     let batch := sorted.extract i (i + max 16 (min 256 (window - out.size)))
-    -- 先讀不含內文的文件做 meta / site 過濾，需要片語或詞距時才讀通過者的內文
-    let light ← s.getDocs (batch.map (·.1)) false
-    let pass := (batch.zip light).filter fun (_, doc) =>
-      q.metas.all (·.check doc) && (q.sites.isEmpty || q.sites.any (siteMatches · doc.url))
-    let docs ← if needUnits && !pass.isEmpty then s.getDocs (pass.map (·.1.1)) true
-      else pure (pass.map (·.2))
-    for ((d, sc), _) in pass, doc in docs do
+    -- 先用欄位或不含內文的文件做 meta / site 過濾，需要片語或詞距時才讀通過者的內文
+    let toRead := (batch.map (·.1)).filter needDoc
+    let light : Std.HashMap Nat Doc :=
+      Std.HashMap.ofList (toRead.toList.zip (← s.getDocs toRead false).toList)
+    let pass := batch.filterMap fun (d, sc) =>
+      let doc := light[d]?
+      if q.metas.all (fun c => c.checkVal (metaOf d doc c.key)) &&
+          (q.sites.isEmpty || q.sites.any (siteMatches · (urlOf d doc))) then some (d, sc, doc)
+      else none
+    let docs ← if needUnits && !pass.isEmpty then (·.map some) <$> s.getDocs (pass.map (·.1)) true
+      else pure (pass.map (·.2.2))
+    for (d, sc, _) in pass, doc? in docs do
       if out.size ≥ window then break
+      let doc := doc?.getD default
       let desc := ((metaValue? doc "description").bind jsonText).getD ""
       let text := doc.title ++ " \u0000 " ++ (if doc.body.isEmpty then desc else doc.body)
       let (hits, seen) := if needUnits then table.scan text o.maxUnits else (#[], 0)
@@ -456,7 +508,7 @@ def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResul
           mult := mult * (1 + o.proximity * (k - 1) / (max (span.toFloat - 1) (k - 1)))
       let mut boost := 0.0
       for (key, w) in o.boosts do
-        if let some v := (metaValue? doc key).bind jsonNum then
+        if let some v := (metaOf d doc? key).bind jsonNum then
           if v > 0 then boost := boost + w * Float.log10 (1 + v)
       let final := if toks.isEmpty then boost else sc * mult * (1 + boost)
       out := out.push { doc := d, score := final, data := doc }

@@ -2,6 +2,7 @@ import Lean.Data.Json
 import LeanSearch.Index
 import LeanSearch.Binary
 import LeanSearch.Par
+import LeanSearch.Columns
 
 /-!
 # 磁碟索引
@@ -182,6 +183,7 @@ def ChunkWriter.finish (w : ChunkWriter) : IO Unit := do
 structure DocWriter where
   docs : ChunkWriter
   bodies : Option ChunkWriter
+  cols : ColWriter := {}
 
 def DocWriter.new (dir : FilePath) (chunk : Nat) (body : BodyMode) : IO DocWriter := do
   IO.FS.createDirAll (dir / "docs")
@@ -189,21 +191,30 @@ def DocWriter.new (dir : FilePath) (chunk : Nat) (body : BodyMode) : IO DocWrite
   IO.FS.createDirAll (dir / "body")
   return { docs := { dir, chunk }, bodies := some { dir, chunk, path := bodyChunkPath, offName := "body.off" } }
 
-/-- 一份文件要寫的行：文件塊一行，留內文時再加內文塊一行。`d` 已經依 BodyMode 處理過。 -/
-def docLines (separateBody : Bool) (d : Doc) : String × Option String :=
-  if separateBody then
-    ({ d with body := "" }.toLine, some (String.fromUTF8! (FastJson.pushStr .empty d.body)))
-  else (d.toLine, none)
+/-- 一份文件要寫的東西：文件塊一行，留內文時再加內文塊一行，還有 meta 欄位的值。 -/
+structure DocRow where
+  line : String
+  body : Option String
+  cells : Array (Option String × ByteArray)
 
-def DocWriter.addLines (w : DocWriter) (l : String × Option String) : IO DocWriter := do
-  let docs ← w.docs.add l.1
-  match w.bodies, l.2 with
-  | some b, some bl => return { docs, bodies := some (← b.add bl) }
-  | _, _ => return { w with docs }
+/-- `d` 已經依 BodyMode 處理過。 -/
+def docRow (separateBody : Bool) (d : Doc) : DocRow :=
+  let cells := docCells d
+  if separateBody then
+    { line := { d with body := "" }.toLine, body := some (String.fromUTF8! (FastJson.pushStr .empty d.body)), cells }
+  else { line := d.toLine, body := none, cells }
+
+def DocWriter.addRow (w : DocWriter) (r : DocRow) : IO DocWriter := do
+  let { docs, bodies, cols } := w
+  let docs ← docs.add r.line
+  let cols := cols.add r.cells
+  match bodies, r.body with
+  | some b, some bl => return { docs, bodies := some (← b.add bl), cols }
+  | _, _ => return { docs, bodies, cols }
 
 /-- `d` 已經依 BodyMode 處理過。 -/
 def DocWriter.add (w : DocWriter) (d : Doc) : IO DocWriter :=
-  w.addLines (docLines w.bodies.isSome d)
+  w.addRow (docRow w.bodies.isSome d)
 
 /-- 依序寫入多份文件；每批的處理和轉成 JSON 分給 `jobs` 個核心做。 -/
 def DocWriter.addAll (w : DocWriter) (body : BodyMode) (docs : Array Doc) (jobs : Nat := 1) :
@@ -214,14 +225,15 @@ def DocWriter.addAll (w : DocWriter) (body : BodyMode) (docs : Array Doc) (jobs 
   let mut lo := 0
   while lo < docs.size do
     let hi := min docs.size (lo + batch)
-    let lines := Par.map jobs (docs.extract lo hi) fun d => docLines sep (body.apply d)
-    for l in lines do w ← w.addLines l
+    let rows := Par.map jobs (docs.extract lo hi) fun d => docRow sep (body.apply d)
+    for r in rows do w ← w.addRow r
     lo := hi
   return w
 
 def DocWriter.finish (w : DocWriter) : IO Unit := do
   w.docs.finish
   if let some b := w.bodies then b.finish
+  w.cols.finish w.docs.dir
 
 def encodePostings (ps : Array Posting) : ByteArray := Id.run do
   let mut b := ByteArray.empty
@@ -471,7 +483,7 @@ def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Post
 def prepareSegmentDir (dir : FilePath) : IO Unit := do
   if ← dir.pathExists then
     if ← (dir / "meta.json").pathExists then
-      for sub in ["terms", "docs", "body"] do
+      for sub in ["terms", "docs", "body", "cols"] do
         if ← (dir / sub).pathExists then IO.FS.removeDirAll (dir / sub)
       for f in ["docs.bin", "ids.txt", "docs.off", "body.off"] do
         if ← (dir / f).pathExists then IO.FS.removeFile (dir / f)
@@ -611,6 +623,10 @@ def getDocs (ix : DiskIndex) (ids : Array Nat) (body : Bool := true) : IO (Array
         d := { d with body := ← IO.ofExcept (FastJson.parseStrBytes bdata a e |>.mapError (s!"內文塊 {c}：" ++ ·)) }
     out := out.push d
   return out
+
+/-- 一個 meta 鍵（`none` 是 url）的欄位；沒有欄位檔的舊索引是 `none`。 -/
+def column (ix : DiskIndex) (key : Option String) : IO (Option (Array MetaCell)) :=
+  readColumn ix.dir ix.numDocs key
 
 def getDoc (ix : DiskIndex) (i : Nat) : IO Doc := do
   return (← ix.getDocs #[i])[0]!

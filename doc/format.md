@@ -34,6 +34,9 @@ docs/NNNNN.jsonl     文件（不含內文），一行一份
 docs.off             每份文件在所屬文件塊裡的起始位元組
 body/NNNNN.jsonl     內文，一行一個 JSON 字串（body 為 none 時沒有這個目錄）
 body.off             每份內文在所屬內文塊裡的起始位元組
+cols/keys.txt        有欄位檔的 meta 欄位名稱，一行一個 JSON 字串（v1.5 起）
+cols/N.bin           每個 meta 欄位一個欄位檔，N 是在 keys.txt 的行號（從 0 起）
+cols/url.bin         網址欄位檔
 ```
 
 `meta.json` 最後寫，有它才算完整的分段。
@@ -64,6 +67,11 @@ body.off             每份內文在所屬內文塊裡的起始位元組
   是這份文件那一行在第 `編號 / chunk` 個塊裡的起始位元組。
 - `docs/NNNNN.jsonl`：文件 JSON（`id`、`url`、`title`、`body`、`tags`、`meta`），格式 2 的 `body` 是空字串。
 - `body/NNNNN.jsonl`：和 `docs/` 同一個編號的塊、同一行，是那份文件的內文。
+
+- `cols/*.bin`：`"COL1"`、文件數，接著只列有值的文件：文件編號差值、值。
+  值的第一個位元組是種類：1 字串（最多 64 字，網址不限）、2 數字（zigzag 尾數加指數）、3 true、4 false、
+  5 純量陣列（最多 32 個、512 位元組）、6 看文件（值太長或巢狀，查詢時改讀文件）。沒列到的文件就是沒有這個欄位。
+  沒有 `cols/` 的分段查詢時照舊讀文件。
 
 ### 格式 1
 

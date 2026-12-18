@@ -248,6 +248,45 @@ def testStream : TestM Unit := do
     check s!"stream = mem {jobs} {bs}" (← sameTree a b)
   IO.FS.removeDirAll base
 
+def testColumns : TestM Unit := do
+  let rt (j : Json) : Option Json :=
+    match decodeCell { data := encodeCell j } with
+    | some (.val v, r) => if r.atEnd then some v else none
+    | _ => none
+  for j in [Json.str "MIT", Json.str "", Json.num ⟨-123, 2⟩, Json.num ⟨7, 0⟩, Json.num ⟨0, 0⟩,
+      Json.bool true, Json.bool false, Json.arr #[Json.str "a", Json.num ⟨5, 0⟩, Json.bool true], Json.arr #[],
+      Json.str "定理證明"] do
+    checkEq s!"cell roundtrip {j.compress}" ((rt j).map (·.compress)) (some j.compress)
+  let isUnknown (j : Json) := match decodeCell { data := encodeCell j } with
+    | some (.unknown, _) => true
+    | _ => false
+  check "cell long str" (isUnknown (Json.str ("".pushn 'x' 65)))
+  check "cell 64 str" !(isUnknown (Json.str ("".pushn 'x' 64)))
+  check "cell obj" (isUnknown (Json.mkObj [("a", (1 : Nat))]))
+  check "cell nested arr" (isUnknown (Json.arr #[Json.arr #[]]))
+  check "cell big arr" (isUnknown (Json.arr ((Array.range 33).map fun i => Json.num ⟨Int.ofNat i, 0⟩)))
+  check "cell null in arr" (isUnknown (Json.arr #[Json.null]))
+  -- 欄位寫出再讀回
+  let base ← IO.FS.createTempDir
+  let docs : Array Doc := #[
+    { id := "a", url := "https://a.org", extra := Json.mkObj [("stars", (5 : Nat)), ("k", "x")] },
+    { id := "b", extra := Json.mkObj [("stars", Json.null)] },
+    { id := "c", url := "https://c.org", extra := Json.mkObj [("k", Json.mkObj [])] }]
+  let w := docs.foldl (fun w d => w.add (docCells d)) ({} : ColWriter)
+  w.finish base
+  let showCol (c : Option (Array MetaCell)) : Option (List String) := c.map fun a => a.toList.map fun
+    | .missing => "-"
+    | .unknown => "?"
+    | .val j => j.compress
+  checkEq "col stars" (showCol (← readColumn base 3 (some "stars"))) (some ["5", "-", "-"])
+  checkEq "col k" (showCol (← readColumn base 3 (some "k"))) (some ["\"x\"", "-", "?"])
+  checkEq "col url" (showCol (← readColumn base 3 none)) (some ["\"https://a.org\"", "-", "\"https://c.org\""])
+  checkEq "col absent key" (showCol (← readColumn base 3 (some "nope"))) (some ["-", "-", "-"])
+  checkEq "col no dir" (showCol (← readColumn (base / "x") 3 (some "k"))) none
+  let r ← (readColumn base 4 (some "stars")).toBaseIO
+  check "col count mismatch" (match r with | .error _ => true | .ok _ => false)
+  IO.FS.removeDirAll base
+
 def testFmt : TestM Unit := do
   checkEq "fmt" (fmtScore 1.23456) "1.235"
   checkEq "fmt pad" (fmtScore 2.05) "2.050"
@@ -1081,6 +1120,43 @@ def testQuery : TestM Unit := do
     let b ← search mi (parseQuery qs)
     checkEq s!"multi same {qs}" (b.hits.map (·.data.id)) (a.hits.map (·.data.id))
     check s!"multi score {qs}" ((a.hits.zip b.hits).all fun (x, y) => (x.score - y.score).abs < 1e-9)
+  -- meta 欄位檔：結果和讀文件判斷的完全一樣，包含存不下的值（長字串、物件、大陣列）
+  let longStr := String.join (List.replicate 20 "long text ")
+  let colDocs := qDocs ++ #[
+    { id := "f", url := "https://f.example.org/f", title := "Odd meta", body := "lean odd",
+      extra := Json.mkObj [("stars", Json.num ⟨-15, 1⟩), ("lean", Json.arr #["4", "3"]),
+        ("license", longStr), ("nested", Json.mkObj [("x", (1 : Nat))]), ("flag", true)] },
+    { id := "g", title := "Null meta", body := "lean null",
+      extra := Json.mkObj [("stars", Json.null), ("lean", Json.arr ((Array.range 40).map fun i => Json.str s!"{i}")),
+        ("license", "MIT"), ("flag", false), ("ratio", Json.num ⟨25, 1⟩)] },
+    { id := "h", url := "https://github.com/x/h", title := "No meta", body := "lean plain" }]
+  let memC := Searcher.ofIndex (Index.build colDocs)
+  let dirC := base / "cols"
+  let _ ← createIndex (Index.build (colDocs.extract 0 4)) dirC
+  let _ ← addSegment (Index.build (colDocs.extract 4 colDocs.size)) dirC
+  let colQueries := ["stars:>=10", "stars:<0", "stars:>-2", "lean:4", "lean:3*", "lean:39", "license:mit",
+    "license:long*", "flag:true", "flag:false", "nested:*", "ratio:2.5", "site:example.org",
+    "site:github.com stars:>=10", "lean stars:>=10", "lean license:*", "nosuch:1", "lean:4 site:example.org"]
+  let segDirs := (← dirC.readDir).filter (·.fileName.startsWith "seg-")
+  check "cols written" (← segDirs.allM fun e => (e.path / "cols" / "keys.txt").pathExists)
+  for (label, prep) in [("cols", pure ()), ("old seg", do
+      -- 其中一個分段沒有欄位檔（舊版索引）：全部照舊讀文件
+      if let some e := segDirs[0]? then IO.FS.removeDirAll (e.path / "cols"))] do
+    prep
+    let mc := (← MultiIndex.openDir dirC).searcher
+    for qs in colQueries do
+      for o in [({} : SearchOptions), { boosts := #[("stars", 1.0), ("ratio", 0.5)] }] do
+        let a ← search memC (parseQuery qs) o
+        let b ← search mc (parseQuery qs) o
+        checkEq s!"{label} same {qs} {o.boosts.size}" (b.hits.map (·.data.id)) (a.hits.map (·.data.id))
+        check s!"{label} score {qs}" ((a.hits.zip b.hits).all fun (x, y) => (x.score - y.score).abs < 1e-9)
+  -- 合併後也有欄位檔
+  let _ ← compactIndex dirC
+  let segDirs := (← dirC.readDir).filter (·.fileName.startsWith "seg-")
+  check "compact cols" (← segDirs.allM fun e => (e.path / "cols" / "keys.txt").pathExists)
+  let mc := (← MultiIndex.openDir dirC).searcher
+  for qs in colQueries do
+    checkEq s!"compact cols same {qs}" (← qIds mc qs { limit := 20 }) (← qIds memC qs { limit := 20 })
   -- 片語在很後面（超過 maxUnits）時不排除
   let longDoc : Doc := { id := "long", title := "Long", body := String.join (List.replicate 50 "filler word ") ++ "proof assistant" }
   let lix := Searcher.ofIndex (Index.build #[longDoc])
@@ -1188,6 +1264,6 @@ def testServer : TestM Unit := do
   check "socket bad" (out.startsWith "HTTP/1.1 400") out
 
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
+  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testColumns; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

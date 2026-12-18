@@ -55,7 +55,7 @@ def scanJsonl (paths : Array String) (accept : Doc → Bool) (jobs : Nat := 0)
 /-- 第二遍處理一段文件（`docs[lo:hi]`，文件編號從 `base + lo` 起）：
 分詞後的 postings、各欄位長度、要寫進文件塊的行。 -/
 def processRange (docs : Array Doc) (base lo hi : Nat) (sep : Bool) (body : BodyMode)
-    (parts : Nat) : PartedBuilder × Array FieldCounts × Array (String × Option String) := Id.run do
+    (parts : Nat) : PartedBuilder × Array FieldCounts × Array DocRow := Id.run do
   let mut pb := PartedBuilder.empty parts
   let mut lens := Array.mkEmpty (hi - lo)
   let mut lines := Array.mkEmpty (hi - lo)
@@ -64,7 +64,7 @@ def processRange (docs : Array Doc) (base lo hi : Nat) (sep : Bool) (body : Body
     let (tf, len) := analyze d
     pb := pb.addDoc (base + i) tf
     lens := lens.push len
-    lines := lines.push (docLines sep (body.apply d))
+    lines := lines.push (docRow sep (body.apply d))
   return (pb, lens, lines)
 
 /-- 合併 postings 的背景工作：每一份（依詞的雜湊分）各有一條專用執行緒，
@@ -136,7 +136,7 @@ def writeSegmentStream (paths : Array String) (keep : Array Bool) (dir : FilePat
       let mut w := w
       let mut lens := lens
       for (_, lens', lines) in parts do
-        for l in lines do w ← w.addLines l
+        for l in lines do w ← w.addRow l
         lens := lens ++ lens'
       mw.send (parts.map (·.1))
       return { w, lens, ids := ids ++ sel.map (·.id), ord := ord + docs.size }
