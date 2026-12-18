@@ -154,6 +154,31 @@ leansearch compact -i idx                               # 合併成一個分段
 合併直接用 postings，不需要原始 JSONL，所以「不留內文」的索引也能一直增量更新。
 分段的內文存法不同時，合併後用留得最少的那種。v0.6 以前建的索引也能直接 `--add`。
 
+### 查詢語法
+
+| 寫法 | 意思 |
+|---|---|
+| `lean tactic` | 每個詞都要有；一份都沒有時改成有任一個詞就算（`--and` 不放寬、`--or` 一律任一個） |
+| `tactic OR proof` | 兩個詞有一個就好（`AND` 可寫可不寫） |
+| `+word` / `-word` | 一定要有 / 有就不要 |
+| `"proof assistant"`、`-"a b"` | 片語：要連在一起出現 / 有這個片語就不要 |
+| `title:sat`、`tag:logic` | 詞要出現在標題 / 標籤 |
+| `site:github.com` | 網址主機是它或它的子網域 |
+| `stars:>=100`、`lean:4`、`license:apache*` | `meta` 欄位：數字可用 `> >= < <= =`，字串不分大小寫、可用 `*` |
+
+```sh
+leansearch search -i idx '"category theory"' lean:4
+leansearch search -i idx tactic -mathlib4 'stars:>=200'
+leansearch search -i idx --boost stars=0.3 theorem prover   # 星數多的往前
+leansearch search -i idx 'lean:4' --boost stars             # 只有條件：依星數排
+```
+
+排名先算 BM25F（標題 3、標籤 2、內文 1），再對前 200 名讀出文件做第二輪：
+片語整段出現 ×1.3、查詢詞在內文中靠得越近加分越多（最多 ×1.3）、
+`--boost 欄位=權重` 再乘上 1 + 權重 × log10(1 + 值)。
+片語和詞距要看內文；`--body none` 的索引只能看標題和 `meta.description`，片語找不到時不排除也不加分。
+`>` `<` 在 shell 裡要加引號。1,255 個 repo 的索引上一次查詢約 0.06–0.5 秒（含開索引）。
+
 也可以不建索引，直接搜 JSONL（小資料用）：
 
 ```sh
@@ -184,6 +209,7 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/GitHub.lean` | GitHub 轉接器：搜尋 API、切日期範圍、README、Lean 版本 |
 | `LeanSearch/Segments.lean` | 分段索引：新增分段、刪除、跨分段搜尋、合併 |
 | `LeanSearch/Refresh.lean` | 用條件請求重新檢查爬過的頁面 |
+| `LeanSearch/Query.lean` | 查詢語法、條件過濾、片語與詞距加分、meta 加權 |
 | `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |

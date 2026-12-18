@@ -79,6 +79,21 @@ def tokenize (s : String) : Array String := Id.run do
   out := flushCJK run out
   return out
 
+/-- 比對片語和詞距用的「字」序列：英數字詞（規則同 `tokenize`）和單一個 CJK 字，依原文順序。 -/
+def wordUnits (s : String) (maxUnits : Nat := 1000000) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut word : Array Char := #[]
+  for c0 in s.toList do
+    if out.size ≥ maxUnits then break
+    let c := normalizeChar c0
+    if isWordChar c then word := word.push c
+    else
+      out := flushWord word out
+      word := #[]
+      if isCJK c then out := out.push (String.singleton c)
+  out := flushWord word out
+  return out
+
 /-- 分詞後去掉重複，保留第一次出現的順序。 -/
 def uniqueTokens (s : String) : Array String := Id.run do
   let mut seen : Std.HashSet String := {}

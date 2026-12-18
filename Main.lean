@@ -12,8 +12,10 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
   leansearch delete -i <索引目錄> [<id>…] [--file 刪除清單.txt]
                                               從索引刪掉文件（清單每行一個 id）
   leansearch compact -i <索引目錄>             把所有分段合成一個（不需要原始 JSONL）
-  leansearch search -i <索引目錄> [-n 筆數] [--json] <查詢…>
-  leansearch search <docs.jsonl> [-n 筆數] [--json] <查詢…>
+  leansearch search -i <索引目錄> [-n 筆數] [--json] [--and|--or] [--boost stars=1] <查詢…>
+  leansearch search <docs.jsonl> [-n 筆數] [--json] [--and|--or] [--boost stars=1] <查詢…>
+                                              查詢語法：a OR b、+必要、-排除、\"片語\"、title:詞、tag:詞、
+                                              site:主機、stars:>=100、lean:4（meta 欄位）
                                               搜尋（不建索引，直接讀 JSONL）
   leansearch stats (-i <索引目錄> | <docs.jsonl>)
   leansearch fetch <網址> [--links] [--json]   抓一個網頁，顯示標題、內文和連結
@@ -38,7 +40,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max", "--boost"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -76,20 +78,45 @@ def docSnippet (d : Doc) (query : String) : String :=
     | .error _ => ""
   else snippet d.body query
 
-def printHits (query : String) (hits : Array Hit) (docs : Array Doc) (json : Bool) : IO Unit := do
+def printHits (query : String) (q : Query) (r : SearchResult) (json : Bool) : IO Unit := do
+  let hl := if q.highlight.isEmpty then query else q.highlight
   if json then
-    let arr := (hits.zip docs).map fun (h, d) =>
-      Json.mkObj [("id", d.id), ("url", d.url), ("title", d.title),
-        ("score", toJson h.score), ("snippet", docSnippet d query)]
-    IO.println (Json.mkObj [("query", query), ("total", hits.size), ("hits", Json.arr arr)]).compress
+    let arr := r.hits.map fun h =>
+      Json.mkObj [("id", h.data.id), ("url", h.data.url), ("title", h.data.title),
+        ("score", toJson h.score), ("snippet", docSnippet h.data hl)]
+    IO.println (Json.mkObj [("query", query), ("total", r.matched), ("relaxed", r.relaxed),
+      ("hits", Json.arr arr)]).compress
   else
-    if hits.isEmpty then IO.println s!"找不到「{query}」"
-    for (h, d) in hits.zip docs, i in [1:hits.size+1] do
+    if r.hits.isEmpty then IO.println s!"找不到「{query}」"
+    else if r.relaxed then IO.println "（沒有文件包含全部的詞，改列出包含部分詞的結果）"
+    for h in r.hits, i in [1:r.hits.size+1] do
+      let d := h.data
       let title := if d.title.isEmpty then d.id else d.title
       IO.println s!"{i}. {title}  ({fmtScore h.score})"
       unless d.url.isEmpty do IO.println s!"   {d.url}"
-      let sn := docSnippet d query
+      let sn := docSnippet d hl
       unless sn.isEmpty do IO.println s!"   {sn}"
+
+/-- `--boost stars` 或 `--boost stars=0.5,forks=0.2`。 -/
+def parseBoosts (s : String) : Except String (Array (String × Float)) := do
+  let mut out := #[]
+  for part in s.splitOn "," do
+    let part := part.trimAscii.toString
+    if part.isEmpty then continue
+    match part.splitOn "=" with
+    | [k] => out := out.push (k, 1.0)
+    | [k, v] =>
+      let w ← match v.splitOn "." with
+        | [a] => match a.toNat? with
+          | some n => pure n.toFloat
+          | none => throw s!"--boost 的權重不是數字：{v}"
+        | [a, b] => match (if a.isEmpty then some 0 else a.toNat?), b.toNat? with
+          | some x, some y => pure (x.toFloat + y.toFloat / (10 : Float) ^ b.length.toFloat)
+          | _, _ => throw s!"--boost 的權重不是數字：{v}"
+        | _ => throw s!"--boost 的權重不是數字：{v}"
+      out := out.push (k, w)
+    | _ => throw s!"--boost 寫法不對：{part}"
+  return out
 
 def loadFilter (path : String) : IO DocFilter := do
   IO.ofExcept (Json.parse (← IO.FS.readFile path) >>= DocFilter.fromConfigJson?)
@@ -174,21 +201,21 @@ def cmdIndex (a : Args) : IO UInt32 := do
 def cmdSearch (a : Args) : IO UInt32 := do
   let limit := (← IO.ofExcept (a.nat "-n")).getD 10
   let json := a.has "--json"
-  match a.opts["-i"]? with
-  | some dir =>
-    let query := " ".intercalate a.pos.toList
-    if query.isEmpty then IO.eprintln "請給查詢字串"; return 2
-    let ix ← MultiIndex.openDir dir
-    let hits ← ix.search query limit
-    let docs ← ix.getDocs (hits.map (·.doc))
-    printHits query hits docs json
-  | none =>
-    let some path := a.pos[0]? | IO.eprint usage; return 2
-    let query := " ".intercalate (a.pos.extract 1 a.pos.size).toList
-    if query.isEmpty then IO.eprintln "請給查詢字串"; return 2
-    let ix := Index.build (← loadDocs #[path])
-    let hits := ix.search query limit
-    printHits query hits (hits.map fun h => ix.docs[h.doc]!) json
+  let boosts ← match a.opts["--boost"]? with
+    | some b => IO.ofExcept (parseBoosts b)
+    | none => pure #[]
+  let mode := if a.has "--or" then MatchMode.any else if a.has "--and" then .all else .auto
+  let opts : SearchOptions := { limit, mode, boosts }
+  let (searcher, words) ← match a.opts["-i"]? with
+    | some dir => pure ((← MultiIndex.openDir dir).searcher, a.pos)
+    | none =>
+      let some path := a.pos[0]? | IO.eprint usage; return 2
+      pure (Searcher.ofIndex (Index.build (← loadDocs #[path])), a.pos.extract 1 a.pos.size)
+  let query := " ".intercalate words.toList
+  let q := parseQuery query
+  if q.isEmpty then IO.eprintln "請給查詢字串"; return 2
+  let r ← search searcher q opts
+  printHits query q r json
   return 0
 
 def cmdStats (a : Args) : IO UInt32 := do

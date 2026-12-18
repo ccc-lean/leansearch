@@ -1,0 +1,418 @@
+import Lean.Data.Json
+import LeanSearch.Index
+import LeanSearch.Glob
+import LeanSearch.Url
+import LeanSearch.Segments
+
+/-!
+# 查詢語法與排名
+
+| 寫法 | 意思 |
+|---|---|
+| `lean tactic` | 預設每個詞都要有；都有的文件一份也沒有時，改成有任一個詞就算 |
+| `tactic OR proof` | 兩個詞有一個就好 |
+| `+word` | 一定要有 |
+| `-word`、`-"a b"` | 有就不要 |
+| `"proof assistant"` | 片語：這幾個字要連在一起出現 |
+| `title:word`、`tag:word` | 詞要出現在標題 / 標籤 |
+| `site:github.com` | 網址的主機是它或它的子網域 |
+| `stars:>=100`、`lean:4`、`license:MIT`、`language:Lean*` | `meta` 欄位條件：數字可用 `> >= < <= =`，字串不分大小寫、可用 `*` |
+
+排名：先用 BM25F 算分，再對前 `window` 名做第二輪：
+片語整段出現加分、查詢詞在內文靠得越近加分越多，另外可以依 `meta` 的數值（例如 stars）加權。
+片語和詞距要看內文，用 `--body none` 建的索引沒有內文，只能看標題和描述。
+-/
+
+namespace LeanSearch
+open Lean
+
+inductive CmpOp where
+  | eq | lt | le | gt | ge
+  deriving Inhabited, BEq, Repr
+
+structure MetaCond where
+  key : String
+  op : CmpOp := .eq
+  value : String
+  deriving Inhabited, BEq, Repr
+
+structure Query where
+  /-- 一般詞。每個子句是幾個可以互換（OR）的詞組，每個詞組是一個詞分出來的 token。 -/
+  clauses : Array (Array (Array String)) := #[]
+  required : Array (Array String) := #[]
+  excluded : Array (Array String) := #[]
+  /-- 片語（`wordUnits`），比對連續出現用。 -/
+  phrases : Array (Array String) := #[]
+  /-- 片語分出來的 token，查 postings 用。 -/
+  phraseTokens : Array (Array String) := #[]
+  /-- 排除的片語（`wordUnits`）；在第二輪讀內文時檢查。 -/
+  excludedPhrases : Array (Array String) := #[]
+  titleTerms : Array (Array String) := #[]
+  tagTerms : Array (Array String) := #[]
+  metas : Array MetaCond := #[]
+  sites : Array String := #[]
+  /-- 摘要標示用的文字。 -/
+  highlight : String := ""
+  deriving Inhabited, Repr
+
+/-- 切出查詢的各項：空白分隔，雙引號內的空白不算。 -/
+def lexQuery (s : String) : Array String := Id.run do
+  let mut out := #[]
+  let mut cur := ""
+  let mut inQuote := false
+  for c in s.toList do
+    if c == '"' then
+      inQuote := !inQuote
+      cur := cur.push c
+    else if (c.isWhitespace || c == '\u3000') && !inQuote then
+      if !cur.isEmpty then out := out.push cur
+      cur := ""
+    else cur := cur.push c
+  if !cur.isEmpty then out := out.push cur
+  return out
+
+private def unquote (s : String) : Option String :=
+  if s.length ≥ 2 && s.startsWith "\"" && s.endsWith "\"" then
+    some ((s.drop 1).dropEnd 1).toString
+  else if s.startsWith "\"" then some (s.drop 1).toString   -- 沒有關上的引號
+  else none
+
+private def isKey (k : String) : Bool :=
+  !k.isEmpty && k.all fun c => c.isAlpha || c == '_'
+
+def parseCond (key v : String) : MetaCond :=
+  let pick (p : String) (op : CmpOp) : Option MetaCond :=
+    if v.startsWith p then some { key, op, value := (v.drop p.length).toString } else none
+  (pick ">=" .ge <|> pick "<=" .le <|> pick ">" .gt <|> pick "<" .lt <|> pick "=" .eq).getD
+    { key, op := .eq, value := v }
+
+def parseQuery (s : String) : Query := Id.run do
+  let mut q : Query := {}
+  let mut hl : Array String := #[]
+  let mut orNext := false
+  for item in lexQuery s do
+    if item == "OR" || item == "|" then
+      orNext := !q.clauses.isEmpty
+      continue
+    if item == "AND" then continue
+    let (sign, body) :=
+      if item.length > 1 && item.startsWith "-" then ('-', (item.drop 1).toString)
+      else if item.length > 1 && item.startsWith "+" then ('+', (item.drop 1).toString)
+      else (' ', item)
+    -- 片語
+    if let some ph := unquote body then
+      let toks := uniqueTokens ph
+      if toks.isEmpty then continue
+      match sign with
+      | '-' =>
+        if toks.size == 1 then q := { q with excluded := q.excluded.push toks }
+        else q := { q with excludedPhrases := q.excludedPhrases.push (wordUnits ph) }
+      | _ =>
+        q := { q with phrases := q.phrases.push (wordUnits ph), phraseTokens := q.phraseTokens.push toks }
+        hl := hl.push ph
+      orNext := false
+      continue
+    -- 欄位:值
+    match body.splitOn ":" with
+    | key :: rest@(_ :: _) =>
+      let v := ":".intercalate rest
+      let k := key.toLower
+      if isKey key && !v.isEmpty && k != "http" && k != "https" && sign != '-' then
+        let v' := (unquote v).getD v
+        if k == "title" || k == "intitle" then
+          let toks := uniqueTokens v'
+          unless toks.isEmpty do
+            q := { q with titleTerms := q.titleTerms.push toks }
+            hl := hl.push v'
+        else if k == "tag" || k == "tags" then
+          let toks := uniqueTokens v'
+          unless toks.isEmpty do q := { q with tagTerms := q.tagTerms.push toks }
+        else if k == "site" then
+          q := { q with sites := q.sites.push v'.toLower }
+        else
+          q := { q with metas := q.metas.push (parseCond key v') }
+        orNext := false
+        continue
+    | _ => pure ()
+    -- 一般詞
+    let toks := uniqueTokens body
+    if toks.isEmpty then continue
+    match sign with
+    | '-' => q := { q with excluded := q.excluded.push toks }
+    | '+' =>
+      q := { q with required := q.required.push toks }
+      hl := hl.push body
+    | _ =>
+      if orNext then
+        q := { q with clauses := q.clauses.modify (q.clauses.size - 1) (·.push toks) }
+      else
+        q := { q with clauses := q.clauses.push #[toks] }
+      hl := hl.push body
+    orNext := false
+  return { q with highlight := " ".intercalate hl.toList }
+
+/-- 算分用的 token（不含排除的）。 -/
+def Query.scoringTokens (q : Query) : Array String := Id.run do
+  let mut seen : Std.HashSet String := {}
+  let mut out := #[]
+  let groups := q.clauses.foldl (· ++ ·) #[] ++ q.required ++ q.phraseTokens ++ q.titleTerms ++ q.tagTerms
+  for g in groups do
+    for t in g do
+      unless seen.contains t do
+        seen := seen.insert t
+        out := out.push t
+  return out
+
+def Query.isEmpty (q : Query) : Bool :=
+  q.scoringTokens.isEmpty && q.metas.isEmpty && q.sites.isEmpty
+
+/-! ## meta 條件 -/
+
+private def jsonText (j : Json) : Option String :=
+  match j with
+  | .str s => some s
+  | .num n => some n.toString
+  | .bool b => some (toString b)
+  | _ => none
+
+private def jsonNum (j : Json) : Option Float :=
+  match j with
+  | .num n => some n.toFloat
+  | .str s => (s.toNat?).map (·.toFloat)
+  | _ => none
+
+private def parseFloat? (s : String) : Option Float :=
+  match s.splitOn "." with
+  | [a] => a.toNat?.map (·.toFloat)
+  | [a, b] => do
+    let ia ← (if a.isEmpty then some 0 else a.toNat?)
+    let ib ← b.toNat?
+    return ia.toFloat + ib.toFloat / (10 : Float) ^ b.length.toFloat
+  | _ => none
+
+def metaValue? (d : Doc) (key : String) : Option Json :=
+  match d.extra.getObjVal? key with
+  | .ok Json.null => none
+  | .ok v => some v
+  | .error _ => none
+
+def MetaCond.check (c : MetaCond) (d : Doc) : Bool :=
+  match metaValue? d c.key with
+  | none => false
+  | some v =>
+    match c.op, jsonNum v, parseFloat? c.value with
+    | .eq, some x, some y => x == y
+    | .lt, some x, some y => x < y
+    | .le, some x, some y => x ≤ y
+    | .gt, some x, some y => x > y
+    | .ge, some x, some y => x ≥ y
+    | .eq, _, _ => match jsonText v with
+      | some s => globMatch c.value.toLower s.toLower
+      | none => match v with
+        | .arr xs => xs.any fun x => (jsonText x).any fun s => globMatch c.value.toLower s.toLower
+        | _ => false
+    | _, _, _ => false
+
+def siteMatches (site url : String) : Bool :=
+  match Url.parse? url with
+  | none => false
+  | some u => u.host == site || u.host.endsWith ("." ++ site)
+
+/-! ## 片語與詞距 -/
+
+/-- `needle` 是否連續出現在 `hay` 裡。 -/
+def containsSeq (hay needle : Array String) : Bool := Id.run do
+  if needle.isEmpty then return true
+  if needle.size > hay.size then return false
+  for i in [0:hay.size - needle.size + 1] do
+    let mut ok := true
+    for j in [0:needle.size] do
+      if hay[i + j]! != needle[j]! then
+        ok := false
+        break
+    if ok then return true
+  return false
+
+/-- 包含每一組至少一個字的最短區間長度（字數）。找不到時回傳 none。 -/
+def minSpan (units : Array String) (groups : Array (Std.HashSet String)) : Option Nat := Id.run do
+  let k := groups.size
+  if k == 0 then return none
+  -- 每個位置屬於哪些組
+  let hits : Array (Nat × Nat) := Id.run do
+    let mut out := #[]
+    for u in units, i in [0:units.size] do
+      for g in groups, gi in [0:k] do
+        if g.contains u then out := out.push (i, gi)
+    return out
+  let mut count : Array Nat := Array.replicate k 0
+  let mut covered := 0
+  let mut best : Option Nat := none
+  let mut lo := 0
+  for hi in [0:hits.size] do
+    let (_, g) := hits[hi]!
+    if count[g]! == 0 then covered := covered + 1
+    count := count.modify g (· + 1)
+    while covered == k && lo ≤ hi do
+      let (p0, g0) := hits[lo]!
+      let span := hits[hi]!.1 - p0 + 1
+      if best.all (span < ·) then best := some span
+      count := count.modify g0 (· - 1)
+      if count[g0]! == 0 then covered := covered - 1
+      lo := lo + 1
+  return best
+
+/-! ## 搜尋 -/
+
+/-- 搜尋需要的資料來源；記憶體內的索引和磁碟上的分段索引都能提供。 -/
+structure Searcher where
+  stats : CorpusStats
+  docLen : Nat → FieldCounts
+  postingsFor : Array String → IO (Array (Array Posting))
+  getDocs : Array Nat → IO (Array Doc)
+  /-- 所有有效文件（只有條件、沒有詞的查詢用）。 -/
+  allDocs : IO (Array Nat)
+
+def Searcher.ofIndex (ix : Index) : Searcher where
+  stats := ix.stats
+  docLen := fun i => ix.docLen[i]!
+  postingsFor := fun ts => return ts.map fun t => ix.postings.getD t #[]
+  getDocs := fun ids => return ids.map fun i => ix.docs[i]!
+  allDocs := return Array.range ix.numDocs
+
+def MultiIndex.searcher (mi : MultiIndex) : Searcher where
+  stats := mi.stats
+  docLen := fun i => mi.docLen[i]!
+  postingsFor := mi.postingsFor
+  getDocs := mi.getDocs
+  allDocs := return mi.segs.foldl (fun acc s =>
+    acc ++ ((Array.range s.disk.numDocs).filter s.isLive).map (· + s.base)) #[]
+
+inductive MatchMode where
+  /-- 每個子句都要符合。 -/
+  | all
+  /-- 符合任一個子句就好。 -/
+  | any
+  /-- 先試 `all`，一份都沒有時改用 `any`。 -/
+  | auto
+  deriving Inhabited, BEq, Repr
+
+structure SearchOptions where
+  limit : Nat := 10
+  mode : MatchMode := .auto
+  weights : Weights := {}
+  bm25 : Bm25 := {}
+  /-- 依 `meta` 數值加權：分數 × (1 + 權重 × log10(1 + 值))。 -/
+  boosts : Array (String × Float) := #[]
+  /-- 第二輪排名看前幾名。 -/
+  window : Nat := 200
+  /-- 詞距加分上限（查詢詞緊鄰時）。 -/
+  proximity : Float := 0.3
+  /-- 片語整段出現的加分。 -/
+  phraseBonus : Float := 0.3
+  /-- 詞距只看內文前幾個字。 -/
+  maxUnits : Nat := 20000
+  deriving Inhabited, Repr
+
+structure Result where
+  doc : Nat
+  score : Float
+  data : Doc
+  deriving Inhabited
+
+structure SearchResult where
+  hits : Array Result
+  /-- 符合詞的條件的文件數（meta、site、片語條件在第二輪才檢查，不算在內）。 -/
+  matched : Nat
+  /-- 有沒有從「全部都要」放寬成「有一個就好」。 -/
+  relaxed : Bool := false
+  deriving Inhabited
+
+private def bm25Term (stats : CorpusStats) (avg : Float) (df : Nat) (c len : FieldCounts)
+    (w : Weights) (p : Bm25) : Float :=
+  let tf := c.weighted w
+  let l := len.weighted w
+  idf stats.numDocs df * (tf * (p.k1 + 1) / (tf + p.k1 * (1 - p.b + p.b * l / avg)))
+
+def search (s : Searcher) (q : Query) (o : SearchOptions := {}) : IO SearchResult := do
+  let toks := q.scoringTokens
+  let exToks := (q.excluded.foldl (· ++ ·) #[]).filter (!toks.contains ·)
+  let allToks := toks ++ exToks
+  let tps ← s.postingsFor allToks
+  let mut tf : Std.HashMap String (Std.HashMap Nat FieldCounts) := {}
+  let mut df : Std.HashMap String Nat := {}
+  for t in allToks, ps in tps do
+    df := df.insert t ps.size
+    tf := tf.insert t (ps.foldl (fun m p => m.insert p.doc p.counts) {})
+  let counts (t : String) (d : Nat) : Option FieldCounts := (tf.getD t {})[d]?
+  let has (d : Nat) (g : Array String) : Bool := g.all fun t => (counts t d).isSome
+  let inTitle (d : Nat) (g : Array String) : Bool := g.all fun t => (counts t d).any (·.title > 0)
+  let inTags (d : Nat) (g : Array String) : Bool := g.all fun t => (counts t d).any (·.tags > 0)
+  -- 候選文件
+  let cands ← if toks.isEmpty then s.allDocs else do
+    let mut set : Std.HashSet Nat := {}
+    for t in toks do
+      for (d, _) in tf.getD t {} do set := set.insert d
+    pure set.toArray
+  let base (d : Nat) : Bool :=
+    q.required.all (has d) && !(q.excluded.any (has d)) && q.phraseTokens.all (has d) &&
+    q.titleTerms.all (inTitle d) && q.tagTerms.all (inTags d)
+  let clauseOk (d : Nat) (c : Array (Array String)) : Bool := c.any (has d)
+  let matchAll := cands.filter fun d => base d && q.clauses.all (clauseOk d)
+  let (matched, relaxed) :=
+    if !matchAll.isEmpty || o.mode == .all || q.clauses.size ≤ 1 then (matchAll, false)
+    else if o.mode == .any || o.mode == .auto then
+      (cands.filter fun d => base d && (q.clauses.isEmpty || q.clauses.any (clauseOk d)), true)
+    else (matchAll, false)
+  let matched := if o.mode == .any then
+      cands.filter fun d => base d && (q.clauses.isEmpty || q.clauses.any (clauseOk d))
+    else matched
+  -- 第一輪：BM25F
+  let avg := s.stats.avgLen o.weights
+  let scored := matched.map fun d => Id.run do
+    let len := s.docLen d
+    let mut sc := 0.0
+    for t in toks do
+      if let some c := counts t d then sc := sc + bm25Term s.stats avg (df.getD t 0) c len o.weights o.bm25
+    return (d, sc)
+  let sorted := scored.qsort fun a b => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1)
+  -- 第二輪：讀文件，檢查 meta / site / 片語，加上片語、詞距、meta 加權
+  let window := max o.window o.limit
+  let groups : Array (Std.HashSet String) :=
+    (q.clauses.map fun c => Std.HashSet.ofArray (c.filterMap fun g => (wordUnits (" ".intercalate g.toList))[0]?)) ++
+    (q.required.map fun g => Std.HashSet.ofArray ((wordUnits (" ".intercalate g.toList)).extract 0 1))
+  let groups := groups.filter (!·.isEmpty)
+  let mut out : Array Result := #[]
+  let mut i := 0
+  while i < sorted.size && out.size < window do
+    let batch := sorted.extract i (i + 64)
+    let docs ← s.getDocs (batch.map (·.1))
+    for (d, sc) in batch, doc in docs do
+      if out.size ≥ window then break
+      unless q.metas.all (·.check doc) do continue
+      unless q.sites.isEmpty || q.sites.any (siteMatches · doc.url) do continue
+      let desc := ((metaValue? doc "description").bind jsonText).getD ""
+      let text := doc.title ++ " \u0000 " ++ (if doc.body.isEmpty then desc else doc.body)
+      let needUnits := !q.phrases.isEmpty || !q.excludedPhrases.isEmpty || groups.size ≥ 2
+      let units := if needUnits then wordUnits text o.maxUnits else #[]
+      let mut mult := 1.0
+      if q.excludedPhrases.any (containsSeq units) then continue
+      if !q.phrases.isEmpty then
+        let found := q.phrases.all (containsSeq units)
+        -- 沒有內文時（--body none）無法確認片語，不排除，也不加分
+        if !found && !doc.body.isEmpty then continue
+        if found then mult := mult * (1 + o.phraseBonus)
+      if groups.size ≥ 2 then
+        if let some span := minSpan units groups then
+          let k := groups.size.toFloat
+          mult := mult * (1 + o.proximity * (k - 1) / (max (span.toFloat - 1) (k - 1)))
+      let mut boost := 0.0
+      for (key, w) in o.boosts do
+        if let some v := (metaValue? doc key).bind jsonNum then
+          if v > 0 then boost := boost + w * Float.log10 (1 + v)
+      let final := if toks.isEmpty then boost else sc * mult * (1 + boost)
+      out := out.push { doc := d, score := final, data := doc }
+    i := i + batch.size
+  let ranked := out.qsort fun a b => a.score > b.score || (a.score == b.score && a.doc < b.doc)
+  return { hits := ranked.extract 0 o.limit, matched := matched.size, relaxed }
+
+end LeanSearch

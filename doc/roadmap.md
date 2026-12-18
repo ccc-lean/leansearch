@@ -70,7 +70,7 @@
 - 重爬時用 ETag / Last-Modified 跳過沒變的頁面。
 - GitHub：`--since` 只收某天以後有 push 的 repo。
 
-### v0.8 查詢語法與排名
+### v0.8 查詢語法與排名 ✅
 - 查詢語法：`AND`、`OR`、`-排除`、`"片語"`、`欄位:詞`（如 `title:`、`tag:`）。
 - 片語與詞距加分；GitHub stars 等先驗分數。
 

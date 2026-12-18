@@ -803,7 +803,99 @@ def testRefresh : TestM Unit := do
   checkEq "refresh max" st.checked 2
   checkEq "since query" (sinceQuery "language:Lean" "2026-12-01") "language:Lean pushed:>=2026-12-01"
 
+def qDocs : Array Doc := #[
+  { id := "a", url := "https://github.com/x/a", title := "Lean proof assistant", body := "A tiny proof assistant written in Lean 4.", tags := #["lean", "logic"],
+    extra := Json.mkObj [("stars", (500 : Nat)), ("lean", "4"), ("license", "MIT")] },
+  { id := "b", url := "https://github.com/x/b", title := "Assistant for proofs", body := "The proof checker is an assistant tool. Many words in between proof and assistant here.",
+    extra := Json.mkObj [("stars", (20 : Nat)), ("lean", "3"), ("license", "Apache-2.0")] },
+  { id := "c", url := "https://docs.example.org/c", title := "Tactic guide", body := "How to write a tactic in Lean. tactic tactic.", tags := #["tactic"],
+    extra := Json.mkObj [("stars", (3 : Nat)), ("lean", "4")] },
+  { id := "d", url := "https://example.org/d", title := "定理證明器", body := "用 Lean 寫的定理證明工具", extra := Json.mkObj [("stars", (1000 : Nat))] },
+  { id := "e", url := "https://sub.docs.example.org/e", title := "Ring theory", body := "rings and fields in mathlib",
+    extra := Json.mkObj [("stars", (50 : Nat)), ("lean", "4")] }
+]
+
+def qIds (s : Searcher) (query : String) (o : SearchOptions := {}) : IO (Array String) := do
+  let r ← search s (parseQuery query) o
+  return r.hits.map (·.data.id)
+
+def sortIds (xs : Array String) : Array String := xs.qsort (· < ·)
+
+def testQuery : TestM Unit := do
+  -- 語法
+  checkEq "lex quotes" (lexQuery "a \"b c\" -d") #["a", "\"b c\"", "-d"]
+  let q := parseQuery "lean OR coq +proof -tactic \"proof assistant\" title:guide tag:logic stars:>=10 license:mit site:github.com"
+  checkEq "q clauses" q.clauses #[#[#["lean"], #["coq"]]]
+  checkEq "q required" q.required #[#["proof"]]
+  checkEq "q excluded" q.excluded #[#["tactic"]]
+  checkEq "q excluded phrase" (parseQuery "a -\"b c\"").excludedPhrases #[#["b", "c"]]
+  checkEq "q phrase" q.phrases #[#["proof", "assistant"]]
+  checkEq "q title" q.titleTerms #[#["guide"]]
+  checkEq "q tag" q.tagTerms #[#["logic"]]
+  checkEq "q metas" q.metas #[{ key := "stars", op := .ge, value := "10" }, { key := "license", op := .eq, value := "mit" }]
+  checkEq "q sites" q.sites #["github.com"]
+  checkEq "q url is word" (parseQuery "https://x.org").clauses.size 1
+  checkEq "q AND ignored" (parseQuery "a AND b").clauses #[#[#["a"]], #[#["b"]]]
+  checkEq "q leading OR" (parseQuery "OR a").clauses #[#[#["a"]]]
+  check "q empty" (parseQuery "  , ").isEmpty
+  check "q filter only not empty" !(parseQuery "stars:>5").isEmpty
+  checkEq "cond lt" (parseCond "x" "<3") { key := "x", op := .lt, value := "3" }
+  -- 工具
+  check "seq yes" (containsSeq #["a", "b", "c"] #["b", "c"])
+  check "seq no" !(containsSeq #["a", "b", "c"] #["c", "b"])
+  checkEq "span" (minSpan #["x", "a", "y", "y", "b", "a", "b"] #[Std.HashSet.ofList ["a"], Std.HashSet.ofList ["b"]]) (some 2)
+  checkEq "span none" (minSpan #["a"] #[Std.HashSet.ofList ["a"], Std.HashSet.ofList ["b"]]) none
+  check "site exact" (siteMatches "example.org" "https://example.org/d")
+  check "site sub" (siteMatches "example.org" "https://sub.docs.example.org/e")
+  check "site no" !(siteMatches "ample.org" "https://example.org/d")
+  -- 搜尋
+  let mem := Searcher.ofIndex (Index.build qDocs)
+  checkEq "and" (sortIds (← qIds mem "proof assistant")) #["a", "b"]
+  checkEq "and order proximity" ((← qIds mem "proof assistant")[0]?) (some "a")
+  let r ← search mem (parseQuery "tactic coq")
+  check "auto relaxed" r.relaxed
+  checkEq "auto relaxed ids" (r.hits.map (·.data.id)) #["c"]
+  checkEq "and strict" (← qIds mem "tactic coq" { mode := .all }) #[]
+  checkEq "or" (sortIds (← qIds mem "ring OR tactic")) #["c", "e"]
+  checkEq "or mode" (sortIds (← qIds mem "ring tactic" { mode := .any })) #["c", "e"]
+  checkEq "exclude" (← qIds mem "lean -tactic -定理") #["a"]
+  checkEq "exclude phrase" (sortIds (← qIds mem "proof -\"proof assistant\"")) #["b"]
+  checkEq "phrase" (← qIds mem "\"proof assistant\"") #["a"]
+  checkEq "phrase cjk" (← qIds mem "\"定理證明\"") #["d"]
+  checkEq "required" (← qIds mem "+tactic lean") #["c"]
+  checkEq "title field" (← qIds mem "title:proofs") #["b"]
+  checkEq "tag field" (← qIds mem "lean tag:logic") #["a"]
+  checkEq "meta num" (sortIds (← qIds mem "lean stars:>=10")) #["a", "d"]
+  checkEq "meta lt" (← qIds mem "lean stars:<10") #["c"]
+  checkEq "meta str" (sortIds (← qIds mem "lean:4 stars:>0")) #["a", "c", "e"]
+  checkEq "meta glob" (← qIds mem "license:apache*") #["b"]
+  checkEq "meta missing" (← qIds mem "proof license:mit") #["a"]
+  checkEq "site filter" (sortIds (← qIds mem "site:example.org")) #["c", "d", "e"]
+  checkEq "filter only by boost" (← qIds mem "lean:4" { boosts := #[("stars", 1.0)] }) #["a", "e", "c"]
+  let plain ← qIds mem "lean"
+  let boosted ← qIds mem "lean" { boosts := #[("stars", 2.0)] }
+  check "boost changes order" (plain != boosted) s!"{plain} {boosted}"
+  check "boost moves d up" ((boosted.findIdx? (· == "d")).getD 9 < (plain.findIdx? (· == "d")).getD 9) s!"{plain} {boosted}"
+  checkEq "limit" (← qIds mem "lean" { limit := 2 }).size 2
+  -- 磁碟上的分段索引結果一樣
+  let base ← IO.FS.createTempDir
+  let dir := base / "ix"
+  let _ ← createIndex (Index.build (qDocs.extract 0 3)) dir
+  let _ ← addSegment (Index.build (qDocs.extract 3 5)) dir
+  let mi := (← MultiIndex.openDir dir).searcher
+  for qs in ["proof assistant", "\"proof assistant\"", "lean -tactic", "lean stars:>=10", "site:example.org", "ring OR tactic", "定理"] do
+    let a ← search mem (parseQuery qs)
+    let b ← search mi (parseQuery qs)
+    checkEq s!"multi same {qs}" (b.hits.map (·.data.id)) (a.hits.map (·.data.id))
+    check s!"multi score {qs}" ((a.hits.zip b.hits).all fun (x, y) => (x.score - y.score).abs < 1e-9)
+  -- 沒有內文的索引：片語無法確認，但不排除
+  let dir2 := base / "nobody"
+  let _ ← writeIndex (Index.build qDocs) dir2 (body := .none)
+  let nb := (← MultiIndex.openDir dir2).searcher
+  checkEq "phrase no body" (sortIds (← qIds nb "\"proof assistant\"")) #["a", "b"]
+  IO.FS.removeDirAll base
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1
