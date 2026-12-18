@@ -3,6 +3,7 @@ import Std.Data.HashSet
 import LeanSearch.Fetch
 import LeanSearch.Robots
 import LeanSearch.Glob
+import LeanSearch.Filter
 
 /-!
 # 爬蟲
@@ -15,6 +16,7 @@ import LeanSearch.Glob
 - **上限**：`maxPages` 最多抓幾頁，`maxDepth` 從起始網址最多跟幾層連結。
 - **禮貌**：同一個主機兩次請求之間至少隔 `delayMs` 毫秒；robots.txt 的 Crawl-delay 較長時用它。
 - **robots.txt**：預設遵守；頁面的 `<meta name=robots>` noindex 不收進索引、nofollow 不跟連結。
+- **過濾條件**：`filter`（見 `Filter.lean`）不符合的頁面不收，但它的連結照跟。
 
 爬到一半可以存狀態（還沒抓的佇列和看過的網址），之後接著爬。
 -/
@@ -36,6 +38,8 @@ structure CrawlConfig where
   userAgent : String := "leansearch"
   timeoutSec : Nat := 20
   maxBytes : Nat := 5000000
+  /-- 內容過濾條件：不符合的頁面不收，但連結照跟。 -/
+  filter : DocFilter := {}
   deriving Inhabited, Repr
 
 private def getOr {α} [FromJson α] (j : Json) (k : String) (d : α) : Except String α :=
@@ -58,7 +62,10 @@ def CrawlConfig.fromJson? (j : Json) : Except String CrawlConfig := do
     followNofollow := ← getOr j "followNofollow" d.followNofollow
     userAgent := ← getOr j "userAgent" d.userAgent
     timeoutSec := ← getOr j "timeoutSec" d.timeoutSec
-    maxBytes := ← getOr j "maxBytes" d.maxBytes }
+    maxBytes := ← getOr j "maxBytes" d.maxBytes
+    filter := ← match j.getObjVal? "filter" with
+      | .ok f => DocFilter.fromJson? f
+      | .error _ => pure {} }
   if c.seeds.isEmpty then throw "seeds 不能是空的"
   for s in c.seeds do
     if (Url.parse? s).isNone then throw s!"起始網址不合法：{s}"
@@ -191,6 +198,7 @@ def crawl (cfg : CrawlConfig) (env : CrawlEnv) (st : CrawlState) : IO CrawlState
       env.log s!"略過（內容型別 {resp.contentType}）：{url}"
       continue
     if page.noindex then env.log s!"noindex：{url}"
+    else if let some why := cfg.filter.check page.doc then env.log s!"過濾掉（{why}）：{url}"
     else
       env.emit page.doc
       st := { st with emitted := st.emitted + 1 }

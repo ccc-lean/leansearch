@@ -387,7 +387,76 @@ def testFixtureCrawl : TestM Unit := do
   let ix := Index.build (← docs.get)
   checkEq "fixture search" ((ix.search "tactics").map fun h => ix.docs[h.doc]!.title) #["Page A: Lean tactics"]
 
+def testFilter : TestM Unit := do
+  let parse (s : String) : DocFilter := (Json.parse s >>= DocFilter.fromConfigJson?).toOption.getD {}
+  let d1 : Doc := {
+    id := "1"
+    url := "https://github.com/a/lean-x"
+    title := "lean-x"
+    body := "A Lean 4 library with a lakefile."
+    tags := #["lean4"]
+    extra := Json.mkObj [("stars", (12 : Nat)), ("language", "Lean"), ("lang", "en-US")] }
+  let d2 : Doc := {
+    id := "2"
+    url := "https://github.com/b/coq-y"
+    title := "coq-y"
+    body := "A Coq library."
+    extra := Json.mkObj [("stars", (3 : Nat)), ("language", "Coq")] }
+  let d3 : Doc := {
+    id := "3"
+    url := "https://github.com/c/old/issues/1"
+    title := "old"
+    body := "Lean 3 project with leanpkg.toml"
+    extra := Json.mkObj [("lang", "zh-TW")] }
+  check "filter empty" ({} : DocFilter).isEmpty
+  check "filter empty accepts" (({} : DocFilter).accepts d2)
+  let f := parse "{\"mustContainAny\":[\"lean\",\"lake\"]}"
+  check "filter any" (f.accepts d1 && !f.accepts d2 && f.accepts d3)
+  let f := parse "{\"mustContainAll\":[\"lean\",\"library\"]}"
+  check "filter all" (f.accepts d1 && !f.accepts d2 && !f.accepts d3)
+  let f := parse "{\"mustNotContain\":[\"leanpkg.toml\"]}"
+  check "filter not" (f.accepts d1 && !f.accepts d3)
+  let f := parse "{\"minChars\":30}"
+  check "filter min" (f.accepts d1 && !f.accepts d2)
+  let f := parse "{\"maxChars\":30}"
+  check "filter max" (!f.accepts d1 && f.accepts d2)
+  let f := parse "{\"exclude\":[\"*/issues/*\"]}"
+  check "filter url exclude" (f.accepts d1 && !f.accepts d3)
+  let f := parse "{\"include\":[\"https://github.com/a/*\"]}"
+  check "filter url include" (f.accepts d1 && !f.accepts d2)
+  let f := parse "{\"languages\":[\"en\"]}"
+  check "filter lang" (f.accepts d1 && f.accepts d2 && !f.accepts d3)
+  let f := parse "{\"tagsAny\":[\"LEAN4\"]}"
+  check "filter tags" (f.accepts d1 && !f.accepts d2)
+  let f := parse "{\"meta\":{\"language\":\"Lean*\"}}"
+  check "filter meta" (f.accepts d1 && !f.accepts d2 && !f.accepts d3)
+  let f := parse "{\"metaMin\":{\"stars\":10}}"
+  check "filter metaMin" (f.accepts d1 && !f.accepts d2 && !f.accepts d3)
+  -- 包在爬蟲設定檔裡
+  let f := parse "{\"seeds\":[\"https://x.org/\"],\"filter\":{\"metaMin\":{\"stars\":10}}}"
+  check "filter from crawl config" (f.accepts d1 && !f.accepts d2)
+  checkEq "filter reason" ((parse "{\"metaMin\":{\"stars\":10}}").check d2) (some "meta.stars = 3 小於 10")
+  check "filter bad" ((Json.parse "{\"metaMin\":{\"stars\":\"x\"}}" >>= DocFilter.fromJson?).toBool == false)
+  -- 中文詞
+  let f := parse "{\"mustContainAny\":[\"搜尋引擎\"]}"
+  check "filter cjk" (f.accepts { id := "z", body := "這是搜尋引擎的介紹" } && !f.accepts { id := "y", body := "搜尋與引用" })
+  -- 爬蟲套用過濾條件：不收但連結照跟
+  let cfg : CrawlConfig := {
+    seeds := #["https://s.org/"]
+    excludeUrls := #["*.pdf"]
+    delayMs := 0
+    filter := { mustContainAny := #["c", "d"] } }
+  let (docs, fetched, _, _) ← runFakeCrawl cfg
+  checkEq "crawl filter docs" docs #["C", "D"]
+  check "crawl filter follows links" (fetched.contains "https://s.org/d")
+
+def testTextLinks : TestM Unit := do
+  let md := "See [docs](https://a.org/docs), <https://b.org/x>, and https://c.org/y. Also [rel](sub/page.md) and [same](https://a.org/docs)."
+  let ls := (textLinks md (Url.parse? "https://raw.example/u/r/README.md")).map (·.url)
+  checkEq "text links" ls #["https://a.org/docs", "https://b.org/x", "https://c.org/y", "https://raw.example/u/r/sub/page.md"]
+  checkEq "text links none" (textLinks "no links here" none).size 0
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

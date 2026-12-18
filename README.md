@@ -66,8 +66,32 @@ leansearch index pages.jsonl -o idx
 | `delayMs` | 同一主機兩次請求的間隔（robots.txt 的 Crawl-delay 較長時用它） | 1000 |
 | `respectRobots` | 遵守 robots.txt | `true` |
 | `followNofollow` | 跟 `rel=nofollow` 的連結 | `false` |
+| `filter` | 內容過濾條件（見下面），不合的頁面不收，但連結照樣跟 | 無 |
 
 有 `--state` 時，爬到一半中斷可以再跑同一個指令接著爬，輸出會附加到同一個檔案（建索引時同網址以後面的為準）。
+
+### 過濾條件
+
+爬的時候（設定檔的 `filter`）、事後（`filter` 指令）或建索引時（`index --filter`）都能用同一份條件過濾文件：
+
+```sh
+leansearch filter config/filter-lean.json pages.jsonl -o kept.jsonl --verbose
+leansearch index pages.jsonl -o idx --filter config/filter-lean.json
+```
+
+| 欄位 | 意思 |
+|---|---|
+| `minChars` / `maxChars` | 標題 + 內文的字數下限 / 上限 |
+| `mustContainAny` | 至少出現其中一個詞（比對斷詞後的結果，不分大小寫） |
+| `mustContainAll` | 每個詞都要出現 |
+| `mustNotContain` | 出現任何一個就不收 |
+| `include` / `exclude` | 網址樣式 |
+| `languages` | 頁面語言（`<html lang>`，`zh` 也接受 `zh-TW`） |
+| `tagsAny` | 至少有其中一個標籤 |
+| `meta` | `meta` 欄位要符合樣式，例如 `{"language": "Lean"}` |
+| `metaMin` | `meta` 數值下限，例如 `{"stars": 10}` |
+
+範例：`config/filter-lean.json`（只留跟 Lean 有關的頁面）、`config/github-lean.json`（從 GitHub topic 頁爬 Lean 專案，只收 repo 首頁）。GitHub 的網頁爬法這裡還沒實際跑過；v0.6 會改用 GitHub API，比爬網頁可靠。
 
 也可以不建索引，直接搜 JSONL（小資料用）：
 
@@ -95,6 +119,7 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/Glob.lean` | 網址樣式的 `*`、`?` 比對 |
 | `LeanSearch/Robots.lean` | robots.txt 解析與判斷 |
 | `LeanSearch/Crawler.lean` | 爬蟲：佇列、條件、禮貌延遲、存檔續爬 |
+| `LeanSearch/Filter.lean` | 內容過濾條件 |
 | `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |

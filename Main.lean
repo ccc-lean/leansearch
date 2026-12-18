@@ -4,7 +4,7 @@ open LeanSearch Lean
 
 def usage : String := "leansearch " ++ LeanSearch.version ++ "
 用法：
-  leansearch index <docs.jsonl…> -o <索引目錄> [--body full|summary|none] [--shards N] [--chunk N]
+  leansearch index <docs.jsonl…> -o <索引目錄> [--body full|summary|none] [--filter 條件.json] [--shards N] [--chunk N]
                                               建立磁碟索引（同 id 以後面的為準）
                                               --body：內文存全文（預設）、只存開頭摘要、或不存
   leansearch search -i <索引目錄> [-n 筆數] [--json] <查詢…>
@@ -14,6 +14,8 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
   leansearch fetch <網址> [--links] [--json]   抓一個網頁，顯示標題、內文和連結
   leansearch extract <檔案.html> [--base 網址] [--links] [--json]
                                               解析本機 HTML 檔
+  leansearch filter <條件.json> <docs.jsonl…> -o <輸出.jsonl> [--verbose]
+                                              依過濾條件挑文件（條件檔可以是爬蟲設定檔）
   leansearch crawl <crawl.json> -o <pages.jsonl> [--state <state.json>] [--max-pages N] [--quiet]
                                               依爬蟲條件爬網頁，文件附加到輸出檔；
                                               有 --state 時可中斷後接著爬
@@ -27,7 +29,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -80,6 +82,30 @@ def printHits (query : String) (hits : Array Hit) (docs : Array Doc) (json : Boo
       let sn := docSnippet d query
       unless sn.isEmpty do IO.println s!"   {sn}"
 
+def loadFilter (path : String) : IO DocFilter := do
+  IO.ofExcept (Json.parse (← IO.FS.readFile path) >>= DocFilter.fromConfigJson?)
+
+def cmdFilter (a : Args) : IO UInt32 := do
+  let some (fpath : String) := a.pos[0]? | IO.eprintln "請給過濾條件檔"; return 2
+  let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定輸出檔"; return 2
+  let f ← loadFilter fpath
+  let docs ← loadDocs (a.pos.extract 1 a.pos.size)
+  let mut kept := #[]
+  let mut reasons : Std.HashMap String Nat := {}
+  for d in docs do
+    match f.check d with
+    | none => kept := kept.push d
+    | some why =>
+      if a.has "--verbose" then IO.eprintln s!"不收 {d.id}：{why}"
+      -- 原因統計：去掉數字細節
+      let key := (why.splitOn "（").head!
+      reasons := reasons.insert key (reasons.getD key 0 + 1)
+  IO.FS.writeFile out (String.join (kept.toList.map fun d => d.toJson.compress ++ "\n"))
+  IO.println s!"收 {kept.size} 份，不收 {docs.size - kept.size} 份"
+  for (k, n) in reasons.toArray.qsort (fun a b => a.2 > b.2) do
+    IO.println s!"  {k}：{n}"
+  return 0
+
 def cmdIndex (a : Args) : IO UInt32 := do
   let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定索引目錄"; return 2
   if a.pos.isEmpty then IO.eprintln "請給 JSONL 文件檔"; return 2
@@ -91,7 +117,12 @@ def cmdIndex (a : Args) : IO UInt32 := do
       | some m => pure m
       | none => IO.eprintln s!"--body 要是 full、summary 或 none，收到 {s}"; return 2
   let t0 ← IO.monoMsNow
-  let docs ← loadDocs a.pos
+  let mut docs ← loadDocs a.pos
+  if let some fp := a.opts["--filter"]? then
+    let f ← loadFilter fp
+    let before := docs.size
+    docs := docs.filter f.accepts
+    IO.println s!"過濾：{before} 份中收 {docs.size} 份"
   let ix := Index.build docs
   let info ← writeIndex ix out shards (chunk.getD 256) body
   let t1 ← IO.monoMsNow
@@ -213,6 +244,7 @@ def run (cmd : String) (rest : List String) : IO UInt32 := do
   | "fetch" => cmdFetch a
   | "extract" => cmdExtract a
   | "crawl" => cmdCrawl a
+  | "filter" => cmdFilter a
   | _ => IO.eprint usage; return 2
 
 def main (args : List String) : IO UInt32 := do

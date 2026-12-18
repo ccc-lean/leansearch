@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import LeanSearch.Html
 import LeanSearch.Doc
+import Std.Data.HashSet
 
 /-!
 # 抓取網頁
@@ -13,7 +14,7 @@ namespace LeanSearch
 open Lean
 
 structure FetchOptions where
-  userAgent : String := "leansearch/0.4 (+https://github.com/ccc-lean/leansearch)"
+  userAgent : String := "leansearch/0.5 (+https://github.com/ccc-lean/leansearch)"
   timeoutSec : Nat := 20
   maxBytes : Nat := 5000000
   maxRedirects : Nat := 5
@@ -138,6 +139,50 @@ def isTextType (ct : String) : Bool :=
   let ct := ct.toLower
   ct.startsWith "text/plain" || ct.startsWith "text/markdown" || ct.startsWith "text/x-markdown"
 
+/-- 從 Markdown 或純文字抓連結：`[文字](網址)`、`<網址>` 和裸露的 http(s) 網址。 -/
+def textLinks (body : String) (base : Option Url) : Array Link := Id.run do
+  let cs := body.toList.toArray
+  let n := cs.size
+  let mut out : Array Link := #[]
+  let mut seen : Std.HashSet String := {}
+  let mut i := 0
+  let stopChar (c : Char) : Bool := c.isWhitespace || c == ')' || c == '>' || c == '"' || c == '\'' || c == ']'
+  while i < n do
+    let c := cs[i]!
+    let mut raw : Option String := none
+    let mut next := i + 1
+    if c == ']' && i + 1 < n && cs[i+1]! == '(' then
+      let mut j := i + 2
+      while j < n && !stopChar cs[j]! do j := j + 1
+      raw := some (String.ofList (cs.extract (i + 2) j).toList)
+      next := j
+    else if c == 'h' && (i == 0 || !(cs[i-1]!.isAlphanum || cs[i-1]! == '(' || cs[i-1]! == '<')) then
+      let head := String.ofList (cs.extract i (min n (i + 8))).toList
+      if head.startsWith "https://" || head.startsWith "http://" then
+        let mut j := i
+        while j < n && !stopChar cs[j]! do j := j + 1
+        raw := some (String.ofList (cs.extract i j).toList)
+        next := j
+    else if c == '<' then
+      let head := String.ofList (cs.extract (i + 1) (min n (i + 9))).toList
+      if head.startsWith "https://" || head.startsWith "http://" then
+        let mut j := i + 1
+        while j < n && !stopChar cs[j]! do j := j + 1
+        raw := some (String.ofList (cs.extract (i + 1) j).toList)
+        next := j
+    if let some r := raw then
+      -- 去掉句尾標點
+      let r := (r.dropEndWhile fun ch => ch == '.' || ch == ',' || ch == ';' || ch == ':').toString
+      let abs := match base with
+        | some b => (b.resolve r).map Url.toString
+        | none => Url.normalize? r
+      if let some u := abs then
+        unless seen.contains u do
+          seen := seen.insert u
+          out := out.push { url := u }
+    i := next
+  return out
+
 /-- 抓下來的頁面：轉好的文件，加上連結和 robots 標記。 -/
 structure Page where
   doc : Doc
@@ -159,7 +204,7 @@ def responseToPage (r : Response) : Option Page :=
   else if isTextType r.contentType then
     let title := ((r.body.splitOn "\n").find? (!·.trimAscii.isEmpty)).getD ""
     let title := (title.trimAscii.toString.dropWhile (· == '#')).trimAscii.toString
-    some { doc := { id := url, url, title, body := r.body } }
+    some { doc := { id := url, url, title, body := r.body }, links := textLinks r.body (Url.parse? url) }
   else none
 
 end LeanSearch
