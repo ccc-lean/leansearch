@@ -14,7 +14,7 @@ namespace LeanSearch
 open Lean
 
 structure FetchOptions where
-  userAgent : String := "leansearch/0.6 (+https://github.com/ccc-lean/leansearch)"
+  userAgent : String := "leansearch/0.7 (+https://github.com/ccc-lean/leansearch)"
   timeoutSec : Nat := 20
   maxBytes : Nat := 5000000
   maxRedirects : Nat := 5
@@ -191,6 +191,16 @@ structure Page where
   nofollow : Bool := false
   deriving Inhabited
 
+/-- 把回應的 ETag、Last-Modified 記到文件的 meta，之後更新時可以用條件請求。 -/
+def addValidators (r : Response) (extra : Json) : Json := Id.run do
+  let mut fields : List (String × Json) := match extra with
+    | .obj kvs => kvs.toList
+    | _ => []
+  for (h, k) in [("etag", "etag"), ("last-modified", "lastModified")] do
+    if let some v := r.header? h then
+      fields := fields.filter (·.1 != k) ++ [(k, Json.str v)]
+  return if fields.isEmpty then extra else Json.mkObj fields
+
 /-- 把回應轉成頁面；不支援的內容型別回傳 none。 -/
 def responseToPage (r : Response) : Option Page :=
   let url := (Url.normalize? r.finalUrl).getD r.finalUrl
@@ -199,12 +209,13 @@ def responseToPage (r : Response) : Option Page :=
     let body := if p.description.isEmpty then p.text else p.description ++ "\n\n" ++ p.text
     let extra := Json.mkObj [("description", p.description), ("lang", p.lang),
       ("canonical", match p.canonical with | some c => Json.str c | none => Json.null)]
-    some { doc := { id := url, url, title := p.title, body, extra }, links := p.links,
+    some { doc := { id := url, url, title := p.title, body, extra := addValidators r extra }, links := p.links,
            noindex := p.noindex, nofollow := p.nofollow }
   else if isTextType r.contentType then
     let title := ((r.body.splitOn "\n").find? (!·.trimAscii.isEmpty)).getD ""
     let title := (title.trimAscii.toString.dropWhile (· == '#')).trimAscii.toString
-    some { doc := { id := url, url, title, body := r.body }, links := textLinks r.body (Url.parse? url) }
+    some { doc := { id := url, url, title, body := r.body, extra := addValidators r Json.null },
+           links := textLinks r.body (Url.parse? url) }
   else none
 
 end LeanSearch

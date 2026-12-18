@@ -5,11 +5,12 @@ import LeanSearch.Binary
 /-!
 # 磁碟索引
 
-索引目錄的內容：
+一個分段（見 `Segments.lean`）目錄的內容：
 
 ```
 meta.json            格式版本、文件數、分片數、每塊文件數、欄位總長度
 docs.bin             每份文件的欄位長度（varint），排名時要用
+ids.txt              每份文件的 id（每行一個 JSON 字串），增量更新時判斷哪些文件被蓋掉
 terms/NNNN.bin       詞典與 postings，依詞的 FNV-1a 雜湊分片
 docs/NNNNN.jsonl     文件原文，每塊 `chunk` 份
 ```
@@ -41,6 +42,10 @@ inductive BodyMode where
   /-- 不留內文，只建索引；結果只有標題、網址、標籤和 meta。 -/
   | none
   deriving Inhabited, BEq, Repr
+
+/-- 留得越少越小：none < summary < full。 -/
+def BodyMode.level : BodyMode → Nat
+  | .none => 0 | .summary => 1 | .full => 2
 
 def BodyMode.toString : BodyMode → String
   | .full => "full" | .summary => "summary" | .none => "none"
@@ -198,6 +203,58 @@ def decodeDocLens (data : ByteArray) : Except String (Array FieldCounts) := do
     r := r3
   return out
 
+/-- `ids.txt`：每行一個文件 id（JSON 字串，避免 id 裡有換行）。 -/
+def idsText (ids : Array String) : String :=
+  String.join (ids.toList.map fun i => (Json.str i).compress ++ "\n")
+
+def parseIds (s : String) : Except String (Array String) := do
+  let mut out := #[]
+  for line in s.splitOn "\n" do
+    if line.isEmpty then continue
+    out := out.push (← Json.parse line >>= fromJson?)
+  return out
+
+/-- 把分片裡所有的詞和 postings 解出來（給合併用）。 -/
+def decodeShard (data : ByteArray) : Except String (Array (String × Array Posting)) := do
+  let some r := (Reader.magic { data } "LST1") | throw "分片檔格式錯誤"
+  let some (n, r) := r.varint | throw "分片檔格式錯誤"
+  let mut r := r
+  let mut out := #[]
+  for _ in [0:n] do
+    let some (t, r1) := r.str | throw "分片檔格式錯誤"
+    let some (df, r2) := r1.varint | throw "分片檔格式錯誤"
+    let some (len, r3) := r2.varint | throw "分片檔格式錯誤"
+    let some (bs, r4) := r3.bytes len | throw "分片檔格式錯誤"
+    let some ps := decodePostings bs df | throw "postings 格式錯誤"
+    out := out.push (t, ps)
+    r := r4
+  return out
+
+/-- 寫分段的其餘部分（文件塊以外）：docs.bin、ids.txt、詞典分片，最後寫 meta.json。 -/
+def writeSegmentRest (dir : FilePath) (postings : Std.HashMap String (Array Posting))
+    (docLen : Array FieldCounts) (ids : Array String) (shards chunk : Nat) (body : BodyMode) :
+    IO StoreInfo := do
+  IO.FS.createDirAll (dir / "terms")
+  IO.FS.writeBinFile (dir / "docs.bin") (encodeDocLens docLen)
+  IO.FS.writeFile (dir / "ids.txt") (idsText ids)
+  let mut buckets : Array (Array (String × Array Posting)) := Array.replicate shards #[]
+  for (t, ps) in postings do
+    let s := shardOf t shards
+    buckets := buckets.modify s (·.push (t, ps))
+  for s in [0:shards] do
+    let sorted := buckets[s]!.qsort (fun a b => a.1 < b.1)
+    IO.FS.writeBinFile (shardPath dir s) (encodeShard sorted)
+  let info : StoreInfo := {
+    numDocs := docLen.size
+    numTerms := postings.size
+    shards := shards
+    chunk := chunk
+    totalLen := docLen.foldl FieldCounts.add {}
+    body := body }
+  -- meta.json 最後寫，代表這個分段完整
+  IO.FS.writeFile (dir / "meta.json") (info.toJson.pretty ++ "\n")
+  return info
+
 /-- 把記憶體內的索引寫到目錄 `dir`。目錄裡若已有舊索引（有 meta.json）會整個換掉；
 若目錄非空又不是索引，就拒絕寫入，避免蓋掉別的檔案。 -/
 def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Nat := 256)
@@ -208,6 +265,8 @@ def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chun
     if ← (dir / "meta.json").pathExists then
       for sub in ["terms", "docs"] do
         if ← (dir / sub).pathExists then IO.FS.removeDirAll (dir / sub)
+      for f in ["docs.bin", "ids.txt"] do
+        if ← (dir / f).pathExists then IO.FS.removeFile (dir / f)
       IO.FS.removeFile (dir / "meta.json")
     else if !(← dir.readDir).isEmpty then
       throw <| IO.userError s!"{dir} 不是空目錄，也不是 leansearch 索引，不寫入"
@@ -218,25 +277,7 @@ def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chun
   for c in [0:numChunks] do
     let lines := (ix.docs.extract (c * chunk) ((c + 1) * chunk)).map (fun d => (body.apply d).toJson.compress)
     IO.FS.writeFile (chunkPath dir c) ("\n".intercalate lines.toList ++ "\n")
-  IO.FS.writeBinFile (dir / "docs.bin") (encodeDocLens ix.docLen)
-  -- 詞典分片
-  let mut buckets : Array (Array (String × Array Posting)) := Array.replicate shards #[]
-  for (t, ps) in ix.postings do
-    let s := shardOf t shards
-    buckets := buckets.modify s (·.push (t, ps))
-  for s in [0:shards] do
-    let sorted := buckets[s]!.qsort (fun a b => a.1 < b.1)
-    IO.FS.writeBinFile (shardPath dir s) (encodeShard sorted)
-  let info : StoreInfo := {
-    numDocs := ix.numDocs
-    numTerms := ix.postings.size
-    shards := shards
-    chunk := chunk
-    totalLen := ix.stats.totalLen
-    body := body }
-  -- meta.json 最後寫，代表索引完整
-  IO.FS.writeFile (dir / "meta.json") (info.toJson.pretty ++ "\n")
-  return info
+  writeSegmentRest dir ix.postings ix.docLen (ix.docs.map (·.id)) shards chunk body
 
 /-- 從磁碟開啟的索引。只載入文件長度，其他部分搜尋時才讀。 -/
 structure DiskIndex where
@@ -275,6 +316,20 @@ def postingsFor (ix : DiskIndex) (terms : Array String) : IO (Array (Array Posti
 
 def postings (ix : DiskIndex) (term : String) : IO (Array Posting) := do
   return (← ix.postingsFor #[term])[0]!
+
+/-- 讀每份文件的 id：有 `ids.txt` 就用，沒有（舊版索引）就從文件塊讀。 -/
+def readIds (ix : DiskIndex) : IO (Array String) := do
+  let p := ix.dir / "ids.txt"
+  if ← p.pathExists then
+    let ids ← IO.ofExcept (parseIds (← IO.FS.readFile p))
+    if ids.size == ix.numDocs then return ids
+  let mut out := #[]
+  let numChunks := (ix.numDocs + ix.info.chunk - 1) / ix.info.chunk
+  for c in [0:numChunks] do
+    for line in (← IO.FS.readFile (chunkPath ix.dir c)).splitOn "\n" do
+      if line.isEmpty then continue
+      out := out.push (← IO.ofExcept (Json.parse line >>= Doc.fromJson?)).id
+  return out
 
 def search (ix : DiskIndex) (query : String) (limit : Nat := 10) (w : Weights := {}) (p : Bm25 := {}) :
     IO (Array Hit) := do

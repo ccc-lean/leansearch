@@ -7,6 +7,11 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
   leansearch index <docs.jsonl…> -o <索引目錄> [--body full|summary|none] [--filter 條件.json] [--shards N] [--chunk N]
                                               建立磁碟索引（同 id 以後面的為準）
                                               --body：內文存全文（預設）、只存開頭摘要、或不存
+  leansearch index <docs.jsonl…> -o <索引目錄> --add [--delete-file 刪除清單.txt] [其他選項同上]
+                                              增量更新：加一個分段，同 id 的新文件蓋掉舊的
+  leansearch delete -i <索引目錄> [<id>…] [--file 刪除清單.txt]
+                                              從索引刪掉文件（清單每行一個 id）
+  leansearch compact -i <索引目錄>             把所有分段合成一個（不需要原始 JSONL）
   leansearch search -i <索引目錄> [-n 筆數] [--json] <查詢…>
   leansearch search <docs.jsonl> [-n 筆數] [--json] <查詢…>
                                               搜尋（不建索引，直接讀 JSONL）
@@ -16,10 +21,13 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
                                               解析本機 HTML 檔
   leansearch filter <條件.json> <docs.jsonl…> -o <輸出.jsonl> [--verbose]
                                               依過濾條件挑文件（條件檔可以是爬蟲設定檔）
-  leansearch github <github.json> -o <repos.jsonl> [--state <state.json>] [--max-repos N] [--query Q] [--quiet]
+  leansearch github <github.json> -o <repos.jsonl> [--state <state.json>] [--max-repos N] [--query Q] [--since 日期] [--quiet]
+                                              用 GitHub 搜尋 API 收 repo；--since 只收那天以後有 push 的
   leansearch crawl <crawl.json> -o <pages.jsonl> [--state <state.json>] [--max-pages N] [--quiet]
                                               依爬蟲條件爬網頁，文件附加到輸出檔；
                                               有 --state 時可中斷後接著爬
+  leansearch refresh <pages.jsonl…> -o <changed.jsonl> [--deleted <刪除清單.txt>] [--delay 毫秒] [--max N] [--quiet]
+                                              用條件請求重新檢查爬過的頁面，輸出有變的、列出不見的
   leansearch tokenize <文字…>                 顯示分詞結果
   leansearch version
 "
@@ -30,7 +38,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body", "--state", "--max-pages", "--filter", "--max-repos", "--query", "--delete-file", "--file", "--since", "--deleted", "--delay", "--max"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -107,6 +115,22 @@ def cmdFilter (a : Args) : IO UInt32 := do
     IO.println s!"  {k}：{n}"
   return 0
 
+/-- 每行一個 id 的清單；空行和 `#` 開頭的行略過。 -/
+def readIdList (path : String) : IO (Array String) := do
+  let s ← IO.FS.readFile path
+  return (s.splitOn "\n").toArray.filterMap fun l =>
+    let l := l.trimAscii.toString
+    if l.isEmpty || l.startsWith "#" then none else some l
+
+/-- 索引目錄裡文件庫（各分段的 docs/）的大小。 -/
+def docsDirSize (dir : System.FilePath) : IO Nat := do
+  let mut total := 0
+  if ← (dir / "docs").pathExists then total := total + (← dirSize (dir / "docs"))
+  for e in ← dir.readDir do
+    if e.fileName.startsWith "seg-" && (← (e.path / "docs").pathExists) then
+      total := total + (← dirSize (e.path / "docs"))
+  return total
+
 def cmdIndex (a : Args) : IO UInt32 := do
   let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定索引目錄"; return 2
   if a.pos.isEmpty then IO.eprintln "請給 JSONL 文件檔"; return 2
@@ -125,14 +149,28 @@ def cmdIndex (a : Args) : IO UInt32 := do
     docs := docs.filter f.accepts
     IO.println s!"過濾：{before} 份中收 {docs.size} 份"
   let ix := Index.build docs
-  let info ← writeIndex ix out shards (chunk.getD 256) body
-  let t1 ← IO.monoMsNow
-  let size ← dirSize out
-  let docsSize ← dirSize (System.FilePath.mk out / "docs")
-  IO.println s!"索引完成：{info.numDocs} 份文件、{info.numTerms} 個詞、{info.shards} 個分片，{t1 - t0} ms"
-  IO.println s!"大小：共 {size} 位元組，其中文件庫 {docsSize}、索引 {size - docsSize}（內文：{body.toString}）"
+  let dir := System.FilePath.mk out
+  if a.has "--add" then
+    let deletes ← match a.opts["--delete-file"]? with
+      | some f => readIdList f
+      | none => pure #[]
+    let info? ← addSegment ix dir deletes shards (chunk.getD 256) body
+    let t1 ← IO.monoMsNow
+    let mi ← MultiIndex.openDir dir
+    match info? with
+    | some info => IO.println s!"加入分段：{info.numDocs} 份文件、{info.numTerms} 個詞，{t1 - t0} ms"
+    | none => IO.println s!"沒有新文件，只記錄刪除"
+    unless deletes.isEmpty do IO.println s!"刪除清單：{deletes.size} 個 id"
+    IO.println s!"索引現在有 {mi.numDocs} 份有效文件、{mi.segs.size} 個分段（{mi.numDead} 份舊版本或已刪除）"
+    if mi.segs.size ≥ 8 then IO.println "分段多了，可以用 leansearch compact 合併"
+  else
+    let info ← createIndex ix dir shards (chunk.getD 256) body
+    let t1 ← IO.monoMsNow
+    let size ← dirSize dir
+    let docsSize ← docsDirSize dir
+    IO.println s!"索引完成：{info.numDocs} 份文件、{info.numTerms} 個詞、{info.shards} 個分片，{t1 - t0} ms"
+    IO.println s!"大小：共 {size} 位元組，其中文件庫 {docsSize}、索引 {size - docsSize}（內文：{body.toString}）"
   return 0
-
 def cmdSearch (a : Args) : IO UInt32 := do
   let limit := (← IO.ofExcept (a.nat "-n")).getD 10
   let json := a.has "--json"
@@ -140,7 +178,7 @@ def cmdSearch (a : Args) : IO UInt32 := do
   | some dir =>
     let query := " ".intercalate a.pos.toList
     if query.isEmpty then IO.eprintln "請給查詢字串"; return 2
-    let ix ← DiskIndex.openDir dir
+    let ix ← MultiIndex.openDir dir
     let hits ← ix.search query limit
     let docs ← ix.getDocs (hits.map (·.doc))
     printHits query hits docs json
@@ -156,13 +194,13 @@ def cmdSearch (a : Args) : IO UInt32 := do
 def cmdStats (a : Args) : IO UInt32 := do
   match a.opts["-i"]? with
   | some dir =>
-    let ix ← DiskIndex.openDir dir
+    let ix ← MultiIndex.openDir dir
     IO.println s!"文件數：{ix.numDocs}"
-    IO.println s!"詞數：{ix.info.numTerms}"
+    IO.println s!"分段數：{ix.segs.size}（舊版本或已刪除的文件 {ix.numDead} 份）"
+    IO.println s!"詞數：{", ".intercalate (ix.segs.map (toString ·.disk.info.numTerms)).toList}"
     IO.println s!"postings 數：{← ix.countPostings}"
-    IO.println s!"分片數：{ix.info.shards}"
-    IO.println s!"內文：{ix.info.body.toString}"
-    IO.println s!"平均文件長度：{fmtScore (ix.info.stats.avgLen {})}"
+    IO.println s!"內文：{ix.body.toString}"
+    IO.println s!"平均文件長度：{fmtScore (ix.stats.avgLen {})}"
     IO.println s!"索引大小：{← dirSize dir} 位元組"
   | none =>
     let some path := a.pos[0]? | IO.eprint usage; return 2
@@ -236,6 +274,47 @@ def cmdCrawl (a : Args) : IO UInt32 := do
   IO.eprintln s!"完成：抓了 {fin.fetched} 頁，收錄 {fin.emitted} 份文件，佇列剩 {fin.queue.size - fin.head} 個網址"
   return 0
 
+def cmdDelete (a : Args) : IO UInt32 := do
+  let some dir := a.opts["-i"]? | IO.eprintln "請用 -i 指定索引目錄"; return 2
+  let mut ids := a.pos
+  if let some f := a.opts["--file"]? then ids := ids ++ (← readIdList f)
+  if ids.isEmpty then IO.eprintln "請給要刪的 id"; return 2
+  let _ ← addSegment {} dir ids
+  let mi ← MultiIndex.openDir dir
+  IO.println s!"記錄刪除 {ids.size} 個 id；索引現在有 {mi.numDocs} 份有效文件"
+  return 0
+
+def cmdCompact (a : Args) : IO UInt32 := do
+  let some dir := a.opts["-i"]? | IO.eprintln "請用 -i 指定索引目錄"; return 2
+  let before ← dirSize dir
+  let t0 ← IO.monoMsNow
+  let info ← compactIndex dir (← IO.ofExcept (a.nat "--shards"))
+  let t1 ← IO.monoMsNow
+  IO.println s!"合併完成：{info.numDocs} 份文件、{info.numTerms} 個詞，{t1 - t0} ms"
+  IO.println s!"大小：{before} → {← dirSize dir} 位元組"
+  return 0
+
+def cmdRefresh (a : Args) : IO UInt32 := do
+  let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定輸出的 JSONL 檔"; return 2
+  if a.pos.isEmpty then IO.eprintln "請給爬過的 JSONL 檔"; return 2
+  let docs ← loadDocs a.pos
+  let delay := (← IO.ofExcept (a.nat "--delay")).getD 1000
+  let maxDocs := (← IO.ofExcept (a.nat "--max")).getD 1000000
+  let quiet := a.has "--quiet"
+  let h ← IO.FS.Handle.mk out .write
+  let gh ← match a.opts["--deleted"]? with
+    | some p => some <$> IO.FS.Handle.mk p .write
+    | none => pure none
+  let env : RefreshEnv := {
+    fetch := curlFetcher {}
+    emit := fun d => do h.putStrLn d.toJson.compress; h.flush
+    gone := fun id => do if let some g := gh then g.putStrLn id; g.flush
+    log := fun m => unless quiet do IO.eprintln m }
+  let st ← refreshDocs env docs delay maxDocs
+  IO.eprintln s!"檢查 {st.checked} 份：沒變 {st.unchanged}、更新 {st.changed}、只更新 ETag {st.touched}、不見 {st.gone}、失敗 {st.failed}"
+  if gh.isNone && st.gone > 0 then IO.eprintln "（有不見的頁面；加 --deleted 檔案 可以把它們的 id 存下來）"
+  return 0
+
 def today : IO String := do
   let out ← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%d"] }
   return out.stdout.trimAscii.toString
@@ -246,6 +325,9 @@ def cmdGithub (a : Args) : IO UInt32 := do
   let mut cfg ← IO.ofExcept (Json.parse (← IO.FS.readFile cfgPath) >>= GhConfig.fromJson?)
   if let some n ← IO.ofExcept (a.nat "--max-repos") then cfg := { cfg with maxRepos := n }
   if let some q := a.opts["--query"]? then cfg := { cfg with query := q }
+  if let some d := a.opts["--since"]? then
+    if (parseDay? d).isNone then IO.eprintln s!"--since 要是日期（YYYY-MM-DD），收到 {d}"; return 2
+    cfg := { cfg with query := sinceQuery cfg.query d }
   if cfg.createdTo.isEmpty then cfg := { cfg with createdTo := ← today }
   let some lo := parseDay? cfg.createdFrom | IO.eprintln "createdFrom 不是日期"; return 2
   let some hi := parseDay? cfg.createdTo | IO.eprintln s!"createdTo 不是日期：{cfg.createdTo}"; return 2
@@ -292,6 +374,9 @@ def run (cmd : String) (rest : List String) : IO UInt32 := do
   | "extract" => cmdExtract a
   | "crawl" => cmdCrawl a
   | "github" => cmdGithub a
+  | "delete" => cmdDelete a
+  | "compact" => cmdCompact a
+  | "refresh" => cmdRefresh a
   | "filter" => cmdFilter a
   | _ => IO.eprint usage; return 2
 

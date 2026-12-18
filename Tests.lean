@@ -631,7 +631,179 @@ def testGitHub : TestM Unit := do
   checkEq "gh filter" (d3.map (·.id)) #["github:a/one", "github:a/two", "github:b/four"]
   checkEq "gh filter skipped" s3.skipped 9
 
+/-! ## 分段索引 -/
+
+def segVocab : Array String := #["lean", "proof", "tactic", "group", "ring", "field", "search", "index",
+  "crawler", "theorem", "mathlib", "lake", "parser", "monad", "category", "topology"]
+
+def synthDoc (i : Nat) (salt : Nat := 0) : Doc := Id.run do
+  let mut words := #[]
+  for k in [0:8 + i % 5] do
+    words := words.push segVocab[(i * 7 + k * 3 + salt) % segVocab.size]!
+  return { id := s!"d{i}", url := s!"https://x.org/{i}", title := segVocab[(i + salt) % segVocab.size]!,
+           body := " ".intercalate words.toList, tags := #[segVocab[(i * 5) % segVocab.size]!] }
+
+def segQueries : List String := ["lean", "proof tactic", "group ring field", "search index crawler",
+  "mathlib lake", "monad category topology", "theorem"]
+
+/-- 搜尋結果轉成 (id, 分數) 並排序，方便比較不同索引。 -/
+def multiResults (mi : MultiIndex) (q : String) : IO (Array (String × String)) := do
+  let hits ← mi.search q 100
+  let docs ← mi.getDocs (hits.map (·.doc))
+  return ((docs.zip hits).map fun (d, h) => (d.id, fmtScore h.score 6)).qsort (fun a b => a.1 < b.1)
+
+def memResults (ix : Index) (q : String) : Array (String × String) :=
+  ((ix.search q 100).map fun h => (ix.docs[h.doc]!.id, fmtScore h.score 6)).qsort (fun a b => a.1 < b.1)
+
+def testSegments : TestM Unit := do
+  let base ← IO.FS.createTempDir
+  let dir := base / "ix"
+  let docsA := (Array.range 25).map (synthDoc ·)
+  let docsB := (Array.range 25).map (fun i => i + 15) |>.map fun i => if i < 20 then synthDoc i 1 else synthDoc i
+  let _ ← createIndex (Index.build docsA) dir
+  let _ ← addSegment (Index.build docsB) dir #["d0", "d1", "d2"]
+  let mi ← MultiIndex.openDir dir
+  let final := (docsA.extract 3 15) ++ docsB
+  let fresh := Index.build final
+  checkEq "seg numDocs" mi.numDocs final.size
+  checkEq "seg numDead" mi.numDead 13
+  checkEq "seg count" mi.segs.size 2
+  checkEq "seg totalLen" mi.stats.totalLen fresh.stats.totalLen
+  for q in segQueries do
+    checkEq s!"seg same as rebuild {q}" (← multiResults mi q) (memResults fresh q)
+  checkEq "seg liveIds" ((← mi.liveIds).qsort (· < ·)) ((final.map (·.id)).qsort (· < ·))
+  let upd := (← mi.getDocs ((← mi.search "d15" 100).map (·.doc)))
+  check "seg search by missing" upd.isEmpty
+  -- 被蓋掉的文件拿到的是新版
+  let hits ← mi.search (synthDoc 15 1).title 100
+  let docs ← mi.getDocs (hits.map (·.doc))
+  check "seg updated version" (docs.any fun d => d.id == "d15" && d.title == (synthDoc 15 1).title)
+  check "seg no old version" (!docs.any fun d => d.id == "d15" && d.title == (synthDoc 15).title && (synthDoc 15).title != (synthDoc 15 1).title)
+  -- 只刪不加
+  let r ← addSegment {} dir #["d30"]
+  check "seg delete only" r.isNone
+  let mi ← MultiIndex.openDir dir
+  let final2 := final.filter (·.id != "d30")
+  checkEq "seg delete count" mi.numDocs final2.size
+  checkEq "seg delete keeps segs" mi.segs.size 2
+  checkEq "seg manifest entries" mi.manifest.segments.size 3
+  for q in segQueries do
+    checkEq s!"seg after delete {q}" (← multiResults mi q) (memResults (Index.build final2) q)
+  -- 合併
+  let before ← dirSize dir
+  let info ← compactIndex dir
+  let mi ← MultiIndex.openDir dir
+  checkEq "compact docs" info.numDocs final2.size
+  checkEq "compact one seg" mi.segs.size 1
+  checkEq "compact no dead" mi.numDead 0
+  check "compact smaller" ((← dirSize dir) < before)
+  let names := ((← dir.readDir).map (·.fileName)).qsort (· < ·)
+  checkEq "compact files" names #["index.json", "seg-000004"]
+  for q in segQueries do
+    checkEq s!"compact same {q}" (← multiResults mi q) (memResults (Index.build final2) q)
+  -- 合併後跟直接重建的索引一樣大
+  let dir2 := base / "fresh"
+  let _ ← createIndex (Index.build final2) dir2
+  checkEq "compact size = rebuild" (← dirSize dir) (← dirSize dir2)
+  -- 舊版（只有 meta.json）的索引也能開、能加、能合併
+  let old := base / "old"
+  let _ ← writeIndex (Index.build docsA) old
+  IO.FS.removeFile (old / "ids.txt")
+  let mi ← MultiIndex.openDir old
+  checkEq "v1 open" mi.numDocs 25
+  checkEq "v1 readIds" (← match mi.segs[0]? with | some s => s.disk.readIds | none => pure #[]) (docsA.map (·.id))
+  let _ ← addSegment (Index.build docsB) old
+  let mi ← MultiIndex.openDir old
+  checkEq "v1 add" mi.numDocs 40
+  checkEq "v1 segs" (mi.segs.map (·.name)) #[".", "seg-000001"]
+  let _ ← compactIndex old
+  let names := ((← old.readDir).map (·.fileName)).qsort (· < ·)
+  checkEq "v1 compact files" names #["index.json", "seg-000002"]
+  let mi ← MultiIndex.openDir old
+  for q in segQueries do
+    checkEq s!"v1 compact {q}" (← multiResults mi q) (memResults (Index.build ((docsA.extract 0 15) ++ docsB)) q)
+  -- 內文存法不同時，合併用留得最少的
+  let mixed := base / "mixed"
+  let _ ← createIndex (Index.build docsA) mixed none 256 .full
+  let _ ← addSegment (Index.build docsB) mixed #[] none 256 .none
+  let mi ← MultiIndex.openDir mixed
+  checkEq "mixed body" mi.body.toString "none"
+  let _ ← compactIndex mixed
+  let mi ← MultiIndex.openDir mixed
+  let ds ← mi.getDocs #[0, 1]
+  check "mixed compact body empty" (ds.all (·.body.isEmpty))
+  checkEq "mixed compact title" ds[0]!.title (synthDoc 0).title
+  -- 重新建立會清掉分段；非索引目錄不寫
+  let _ ← createIndex (Index.build (docsA.extract 0 3)) dir
+  let mi ← MultiIndex.openDir dir
+  checkEq "recreate" (mi.numDocs, mi.segs.size) (3, 1)
+  let other := base / "other"
+  IO.FS.createDirAll other
+  IO.FS.writeFile (other / "keep.txt") "x"
+  check "seg refuse" ((← (createIndex (Index.build docsA) other).toBaseIO) matches .error _)
+  check "seg delete needs index" ((← (addSegment {} (base / "none") #["x"]).toBaseIO) matches .error _)
+  -- index.json
+  let m : Manifest := { segments := #[{ name := "seg-000001" }, { name := "", deletes := #["a\nb"] }], next := 3 }
+  checkEq "manifest roundtrip" ((Manifest.fromJson? m.toJson).toOption.map (·.toJson.compress)) (some m.toJson.compress)
+  checkEq "ids roundtrip" (parseIds (idsText #["a", "b\nc", "中文"]) |>.toOption) (some #["a", "b\nc", "中文"])
+  IO.FS.removeDirAll base
+
+/-! ## 重新檢查 -/
+
+def testRefresh : TestM Unit := do
+  let html (t b : String) := s!"<html><head><title>{t}</title></head><body><p>{b}</p></body></html>"
+  let fetch : Fetcher := fun url hs => do
+    match url with
+    | "https://s.org/1" =>
+      if hs.contains "If-None-Match: \"v1\"" then return { url, status := 304 }
+      return { url, status := 200, contentType := "text/html", body := html "One" "x" }
+    | "https://s.org/2" =>
+      let hs : Array (String × String) := #[("etag", "\"v2b\""), ("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")]
+      return { url, status := 200, contentType := "text/html", body := html "Two" "new text", headers := hs }
+    | "https://s.org/3" => return { url, status := 200, contentType := "text/html", body := html "Three" "same" }
+    | "https://s.org/4" => return { url, status := 404 }
+    | "https://s.org/5" => return { url, error := some "timeout" }
+    | "https://s.org/6" =>
+      return { url, status := 200, contentType := "text/html", body := html "Six" "same", headers := #[("etag", "\"v6b\"")] }
+    | "https://s.org/7" => return { url, status := 410 }
+    | _ => return { url, status := 500 }
+  let page (i : Nat) (t b : String) (extra : Json := Json.null) : Doc :=
+    { id := s!"https://s.org/{i}", url := s!"https://s.org/{i}", title := t, body := b, extra }
+  let docs := #[
+    page 1 "One" "x" (Json.mkObj [("etag", "\"v1\"")]),
+    page 2 "Two" "old text" (Json.mkObj [("etag", "\"v2\"")]),
+    page 3 "Three" "same",
+    page 4 "Four" "gone",
+    page 5 "Five" "err",
+    page 6 "Six" "same" (Json.mkObj [("etag", "\"v6\"")]),
+    page 7 "Seven" "gone too"]
+  checkEq "cond headers" (conditionalHeaders docs[0]!) #["If-None-Match: \"v1\""]
+  checkEq "cond headers both" (conditionalHeaders (page 9 "" "" (Json.mkObj [("etag", "e"), ("lastModified", "L")])))
+    #["If-None-Match: e", "If-Modified-Since: L"]
+  checkEq "cond headers none" (conditionalHeaders docs[2]!).size 0
+  let emitted ← IO.mkRef (#[] : Array Doc)
+  let gone ← IO.mkRef (#[] : Array String)
+  let sleeps ← IO.mkRef (#[] : Array Nat)
+  let env : RefreshEnv := {
+    fetch := fetch
+    emit := fun d => emitted.modify (·.push d)
+    gone := fun i => gone.modify (·.push i)
+    sleepMs := fun ms => sleeps.modify (·.push ms)
+    nowMs := pure 0 }
+  let st ← refreshDocs env docs 100
+  checkEq "refresh stats" st { checked := 7, unchanged := 2, changed := 1, touched := 1, gone := 2, failed := 1 }
+  let em ← emitted.get
+  checkEq "refresh emitted" (em.map (·.id)) #["https://s.org/2", "https://s.org/6"]
+  checkEq "refresh new body" em[0]!.body "new text"
+  checkEq "refresh new etag" (em[0]!.extra.getObjValAs? String "etag" |>.toOption) (some "\"v2b\"")
+  checkEq "refresh last-modified" (em[0]!.extra.getObjValAs? String "lastModified" |>.toOption) (some "Wed, 01 Jan 2025 00:00:00 GMT")
+  checkEq "refresh gone" (← gone.get) #["https://s.org/4", "https://s.org/7"]
+  checkEq "refresh polite" (← sleeps.get).size 6
+  let st ← refreshDocs env docs 100 2
+  checkEq "refresh max" st.checked 2
+  checkEq "since query" (sinceQuery "language:Lean" "2026-12-01") "language:Lean pushed:>=2026-12-01"
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

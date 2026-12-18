@@ -247,6 +247,9 @@ def parseSearchPage (body : String) : Except String SearchPage := do
 def sliceQuery (q : String) (lo hi : Int) : String :=
   s!"{q} created:{formatDay lo}..{formatDay hi}"
 
+/-- 只收某天以後有 push 的 repo（增量更新用）。 -/
+def sinceQuery (q : String) (day : String) : String := s!"{q} pushed:>={day}"
+
 def searchUrl (cfg : GhConfig) (q : String) (page : Nat) : String :=
   s!"{cfg.apiBase}/search/repositories?q={percentEncode q}&sort=stars&order=desc" ++
   s!"&per_page={cfg.perPage}&page={page}"

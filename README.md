@@ -133,6 +133,27 @@ GitHub 一個查詢最多給 1000 筆，超過時程式會把建立日期的範�
 
 範例：`config/github-lean.json`（所有主要語言是 Lean 的 repo）、`config/github-lean4.json`（至少一顆星的 Lean 4 專案）。
 
+### 增量更新
+
+索引由幾個分段組成。新抓到的文件加成一個新分段，同 id 的舊文件自動作廢；也可以刪文件。
+搜尋時用全部有效文件的統計算分，結果跟整個重建一樣。分段多了再合併：
+
+```sh
+# GitHub：只收某天以後有 push 的 repo，加進索引
+leansearch github config/github-lean.json -o new.jsonl --since 2026-12-18
+leansearch index new.jsonl -o idx --add --body none
+
+# 網頁：用 ETag / Last-Modified 重新檢查爬過的頁面，只輸出有變的，不見的列進刪除清單
+leansearch refresh pages.jsonl -o changed.jsonl --deleted gone.txt
+leansearch index changed.jsonl -o idx --add --delete-file gone.txt
+
+leansearch delete -i idx https://example.org/old-page   # 直接刪
+leansearch compact -i idx                               # 合併成一個分段
+```
+
+合併直接用 postings，不需要原始 JSONL，所以「不留內文」的索引也能一直增量更新。
+分段的內文存法不同時，合併後用留得最少的那種。v0.6 以前建的索引也能直接 `--add`。
+
 也可以不建索引，直接搜 JSONL（小資料用）：
 
 ```sh
@@ -161,6 +182,8 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/Crawler.lean` | 爬蟲：佇列、條件、禮貌延遲、存檔續爬 |
 | `LeanSearch/Filter.lean` | 內容過濾條件 |
 | `LeanSearch/GitHub.lean` | GitHub 轉接器：搜尋 API、切日期範圍、README、Lean 版本 |
+| `LeanSearch/Segments.lean` | 分段索引：新增分段、刪除、跨分段搜尋、合併 |
+| `LeanSearch/Refresh.lean` | 用條件請求重新檢查爬過的頁面 |
 | `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |

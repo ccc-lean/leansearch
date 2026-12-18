@@ -1,5 +1,20 @@
 # 變更紀錄
 
+## v0.7.0 (2026-12-18)
+
+增量更新。
+
+- 索引改成分段：目錄裡有 `index.json` 和 `seg-NNNNNN/`，每個分段是一個完整的小索引，另外多存 `ids.txt`。
+- `index … --add [--delete-file 清單]`：加一個分段，同 id 的新文件蓋掉舊的，清單裡的 id 刪掉。
+- `delete -i 索引 [id…] [--file 清單]`、`compact -i 索引`。
+- 跨分段搜尋用全部有效文件的統計算 BM25，分數跟整個重建一樣；合併後的大小也跟重建一樣（1,255 個 repo 實測）。
+- 合併直接重新編號 postings，不需要原始 JSONL；分段內文存法不同時用留得最少的。
+- v0.6 以前的索引（只有 `meta.json`）可以直接開、`--add`、合併。
+- 爬到的頁面在 `meta` 記下 `etag`、`lastModified`。
+- `refresh <pages.jsonl> -o changed.jsonl --deleted gone.txt`：用條件請求重新檢查，304 或內容沒變就跳過，404/410/noindex 列進刪除清單。
+- `github … --since 日期`：只收那天以後有 push 的 repo。
+- 測試 317 個。
+
 ## v0.6.0 (2026-12-18)
 
 GitHub 轉接器。
