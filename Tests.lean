@@ -142,13 +142,113 @@ def testStore : TestM Unit := do
   let r ← (writeIndex ix other).toBaseIO
   check "store refuse" (match r with | .error _ => true | .ok _ => false)
   check "store kept" (← (other / "keep.txt").pathExists)
+  -- 內文存放模式：搜尋結果相同，只有存下來的內文不同
+  let longDocs := sampleDocs.push { id := "long", title := "Long", body := String.join (List.replicate 100 "lean words ") }
+  let lix := Index.build longDocs
+  for m in [BodyMode.full, .summary, .none] do
+    let d := base / s!"body-{m.toString}"
+    let _ ← writeIndex lix d none 256 m
+    let dix ← DiskIndex.openDir d
+    checkEq s!"body mode saved {m.toString}" dix.info.body m
+    let a := (lix.search "lean").map (·.doc)
+    let b := (← dix.search "lean").map (·.doc)
+    checkEq s!"body mode same results {m.toString}" b a
+    let doc ← dix.getDoc 5
+    checkEq s!"body mode title {m.toString}" doc.title "Long"
+    let want := match m with
+      | .full => 1100 | .summary => summaryChars + 1 | .none => 0
+    checkEq s!"body mode length {m.toString}" doc.body.length want
   IO.FS.removeDirAll base
 
 def testDedup : TestM Unit := do
   let ds : Array Doc := #[{ id := "a", title := "1" }, { id := "b" }, { id := "a", title := "2" }]
   checkEq "dedup" ((dedupById ds).map (·.title)) #["", "2"]
 
+def testUrl : TestM Unit := do
+  let n (s : String) := Url.normalize? s
+  checkEq "url basic" (n "HTTP://Example.COM") (some "http://example.com/")
+  checkEq "url default port" (n "https://a.org:443/x") (some "https://a.org/x")
+  checkEq "url keep port" (n "http://a.org:8080/x?y=1#z") (some "http://a.org:8080/x?y=1")
+  checkEq "url dots" (n "http://a.org/a/b/../c/./d") (some "http://a.org/a/c/d")
+  checkEq "url dots dir" (n "http://a.org/a/b/..") (some "http://a.org/a/")
+  checkEq "url userinfo" (n "http://u:p@a.org/") (some "http://a.org/")
+  checkEq "url mailto" (n "mailto:a@b.c") none
+  checkEq "url js" (n "javascript:void(0)") none
+  checkEq "url relative not absolute" (n "/x") none
+  checkEq "url bad port" (n "http://a.org:xx/") none
+  checkEq "url file" (n "file:///tmp/a.html") (some "file:///tmp/a.html")
+  let some base := Url.parse? "https://a.org/docs/guide/intro.html?x=1" | check "url base" false
+  let r (s : String) := (base.resolve s).map Url.toString
+  checkEq "resolve abs" (r "http://b.org/z") (some "http://b.org/z")
+  checkEq "resolve proto-rel" (r "//c.org/q") (some "https://c.org/q")
+  checkEq "resolve root" (r "/top") (some "https://a.org/top")
+  checkEq "resolve sibling" (r "next.html") (some "https://a.org/docs/guide/next.html")
+  checkEq "resolve parent" (r "../api/x.html#sec") (some "https://a.org/docs/api/x.html")
+  checkEq "resolve query" (r "?page=2") (some "https://a.org/docs/guide/intro.html?page=2")
+  checkEq "resolve frag" (r "#top") (some "https://a.org/docs/guide/intro.html?x=1")
+  checkEq "resolve mailto" (r "mailto:x@y.z") none
+
+def sampleHtml : String := "<!DOCTYPE html>
+<html lang=\"zh-Hant\"><head>
+<meta charset=utf-8>
+<title>Lean &amp; 搜尋</title>
+<meta name=\"description\" content=\"A &quot;test&quot; page\">
+<link rel=canonical href=\"/canon\">
+<style>body { color: red }</style>
+<script>var x = '<a href=\"/nope\">no</a>';</script>
+</head>
+<body>
+<!-- a comment <a href=\"/hidden\">x</a> -->
+<h1>Hello&nbsp;World</h1>
+<p>First   paragraph with <a href=\"page2.html\">a link</a>.</p>
+<p>Second &#20013;&#x6587; para <A HREF='/abs' rel=\"nofollow\">Abs</A> 3 &lt; 4</p>
+<ul><li>one</li><li>two</li></ul>
+<a href=\"mailto:x@y.z\">mail</a>
+<noscript><p>enable js</p></noscript>
+</body></html>"
+
+def testHtml : TestM Unit := do
+  checkEq "entities" (decodeEntities "a &amp; b &lt;c&gt; &#65;&#x42; &unknown; & x") "a & b <c> AB &unknown; & x"
+  let p := parseHtml sampleHtml (Url.parse? "https://site.org/dir/index.html")
+  checkEq "html title" p.title "Lean & 搜尋"
+  checkEq "html desc" p.description "A \"test\" page"
+  checkEq "html lang" p.lang "zh-Hant"
+  checkEq "html canonical" p.canonical (some "https://site.org/canon")
+  checkEq "html links" (p.links.map (·.url)) #["https://site.org/dir/page2.html", "https://site.org/abs"]
+  checkEq "html link text" (p.links.map (·.text)) #["a link", "Abs"]
+  checkEq "html nofollow" (p.links.map (·.nofollow)) #[false, true]
+  checkEq "html text" p.text "Hello World\n\nFirst paragraph with a link.\n\nSecond 中文 para Abs 3 < 4\n\none\n\ntwo\n\nmail"
+  check "html no script" ((p.text.splitOn "var x").length == 1)
+  check "html no style" ((p.text.splitOn "color").length == 1)
+  let robots := parseHtml "<meta name=robots content=\"NOINDEX, follow\"><p>x"
+  check "robots noindex" (robots.noindex && !robots.nofollow)
+  let none_ := parseHtml "<meta name=\"robots\" content=\"none\">"
+  check "robots none" (none_.noindex && none_.nofollow)
+  -- 壞掉的 HTML 不會出錯
+  let bad := parseHtml "<p>unclosed <a href=x>link <b>bold <i>x < y and <3"
+  check "html bad" (bad.text.length > 0)
+  checkEq "html bad link" (bad.links.size) 0  -- 沒有 base，相對網址不收
+
+def testFetch : TestM Unit := do
+  checkEq "utf8 ok" (decodeUtf8Lossy "中文".toUTF8) "中文"
+  checkEq "utf8 lossy" (decodeUtf8Lossy (ByteArray.mk #[0x61, 0xFF, 0xE4, 0xB8, 0xAD, 0x62])) "a\uFFFD中b"
+  let hs := parseHeaders "HTTP/1.1 301 Moved\r\nLocation: /x\r\n\r\nHTTP/2 200\r\nContent-Type: text/html\r\nETag: \"abc\"\r\nX-A: b:c\r\n"
+  checkEq "headers last block" hs #[("content-type", "text/html"), ("etag", "\"abc\""), ("x-a", "b:c")]
+  let f := mapFetcher [("https://s.org/", "text/html", sampleHtml), ("https://s.org/r.md", "text/markdown", "# Title here\nbody")]
+  let r ← f "https://s.org/" #[]
+  check "map fetch ok" r.ok
+  let some page := responseToPage r | check "page" false
+  checkEq "page title" page.doc.title "Lean & 搜尋"
+  checkEq "page id" page.doc.id "https://s.org/"
+  check "page body has desc" (page.doc.body.startsWith "A \"test\" page")
+  checkEq "page links" page.links.size 2
+  let some md := responseToPage (← f "https://s.org/r.md" #[]) | check "md" false
+  checkEq "md title" md.doc.title "Title here"
+  let r404 ← f "https://s.org/missing" #[]
+  checkEq "map 404" r404.status 404
+  check "binary skipped" (responseToPage { url := "x", status := 200, contentType := "image/png" }).isNone
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

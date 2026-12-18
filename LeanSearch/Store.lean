@@ -14,6 +14,9 @@ terms/NNNN.bin       詞典與 postings，依詞的 FNV-1a 雜湊分片
 docs/NNNNN.jsonl     文件原文，每塊 `chunk` 份
 ```
 
+`meta.json` 的 `body` 記錄內文存了多少：`full` 全文、`summary` 只留開頭一段、`none` 不留內文。
+不論哪一種，倒排索引都是用全文建的，所以搜尋結果一樣，差別只在摘要。
+
 `terms/NNNN.bin` 格式：
 `"LST1"`、詞數，接著每個詞：字串、df、postings 位元組數、postings。
 postings 每筆是：`文件編號差值 × 2 + 旗標`、內文次數，旗標為 1 時再接標題次數、標籤次數（全部 varint）。
@@ -29,6 +32,34 @@ open Lean System
 
 def storeFormat : Nat := 1
 
+/-- 文件原文要存多少。 -/
+inductive BodyMode where
+  /-- 保留全文，摘要可以標出命中的地方。 -/
+  | full
+  /-- 只留內文開頭一段（`summaryChars` 字），當作摘要。 -/
+  | summary
+  /-- 不留內文，只建索引；結果只有標題、網址、標籤和 meta。 -/
+  | none
+  deriving Inhabited, BEq, Repr
+
+def BodyMode.toString : BodyMode → String
+  | .full => "full" | .summary => "summary" | .none => "none"
+
+def BodyMode.parse? : String → Option BodyMode
+  | "full" => some .full | "summary" => some .summary | "none" => some .none | _ => Option.none
+
+def summaryChars : Nat := 300
+
+/-- 依存放模式處理文件內文。 -/
+def BodyMode.apply (m : BodyMode) (d : Doc) : Doc :=
+  match m with
+  | .full => d
+  | .summary =>
+    let cs := d.body.toList
+    if cs.length ≤ summaryChars then d
+    else { d with body := String.ofList (cs.take summaryChars) ++ "…" }
+  | .none => { d with body := "" }
+
 structure StoreInfo where
   format : Nat := storeFormat
   numDocs : Nat := 0
@@ -36,11 +67,12 @@ structure StoreInfo where
   shards : Nat := 1
   chunk : Nat := 256
   totalLen : FieldCounts := {}
+  body : BodyMode := .full
   deriving Inhabited, Repr
 
 def StoreInfo.toJson (s : StoreInfo) : Json :=
   Json.mkObj [("format", s.format), ("numDocs", s.numDocs), ("numTerms", s.numTerms),
-    ("shards", s.shards), ("chunk", s.chunk),
+    ("shards", s.shards), ("chunk", s.chunk), ("body", s.body.toString),
     ("totalLen", Json.mkObj [("title", s.totalLen.title), ("tags", s.totalLen.tags),
       ("body", s.totalLen.body)])]
 
@@ -52,6 +84,7 @@ def StoreInfo.fromJson? (j : Json) : Except String StoreInfo := do
     numTerms := ← j.getObjValAs? Nat "numTerms"
     shards := ← j.getObjValAs? Nat "shards"
     chunk := ← j.getObjValAs? Nat "chunk"
+    body := ((j.getObjValAs? String "body").toOption.bind BodyMode.parse?).getD .full
     totalLen := ⟨← tl.getObjValAs? Nat "title", ← tl.getObjValAs? Nat "tags", ← tl.getObjValAs? Nat "body"⟩ }
 
 def StoreInfo.stats (s : StoreInfo) : CorpusStats := { numDocs := s.numDocs, totalLen := s.totalLen }
@@ -167,8 +200,8 @@ def decodeDocLens (data : ByteArray) : Except String (Array FieldCounts) := do
 
 /-- 把記憶體內的索引寫到目錄 `dir`。目錄裡若已有舊索引（有 meta.json）會整個換掉；
 若目錄非空又不是索引，就拒絕寫入，避免蓋掉別的檔案。 -/
-def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Nat := 256) :
-    IO StoreInfo := do
+def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chunk : Nat := 256)
+    (body : BodyMode := .full) : IO StoreInfo := do
   let shards := (shards.getD (defaultShards ix.numDocs)).max 1
   let chunk := chunk.max 1
   if ← dir.pathExists then
@@ -183,7 +216,7 @@ def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chun
   -- 文件原文
   let numChunks := (ix.numDocs + chunk - 1) / chunk
   for c in [0:numChunks] do
-    let lines := (ix.docs.extract (c * chunk) ((c + 1) * chunk)).map (·.toJson.compress)
+    let lines := (ix.docs.extract (c * chunk) ((c + 1) * chunk)).map (fun d => (body.apply d).toJson.compress)
     IO.FS.writeFile (chunkPath dir c) ("\n".intercalate lines.toList ++ "\n")
   IO.FS.writeBinFile (dir / "docs.bin") (encodeDocLens ix.docLen)
   -- 詞典分片
@@ -199,7 +232,8 @@ def writeIndex (ix : Index) (dir : FilePath) (shards : Option Nat := none) (chun
     numTerms := ix.postings.size
     shards := shards
     chunk := chunk
-    totalLen := ix.stats.totalLen }
+    totalLen := ix.stats.totalLen
+    body := body }
   -- meta.json 最後寫，代表索引完整
   IO.FS.writeFile (dir / "meta.json") (info.toJson.pretty ++ "\n")
   return info

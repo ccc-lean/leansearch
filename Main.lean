@@ -4,12 +4,16 @@ open LeanSearch Lean
 
 def usage : String := "leansearch " ++ LeanSearch.version ++ "
 用法：
-  leansearch index <docs.jsonl…> -o <索引目錄> [--shards N] [--chunk N]
+  leansearch index <docs.jsonl…> -o <索引目錄> [--body full|summary|none] [--shards N] [--chunk N]
                                               建立磁碟索引（同 id 以後面的為準）
+                                              --body：內文存全文（預設）、只存開頭摘要、或不存
   leansearch search -i <索引目錄> [-n 筆數] [--json] <查詢…>
   leansearch search <docs.jsonl> [-n 筆數] [--json] <查詢…>
                                               搜尋（不建索引，直接讀 JSONL）
   leansearch stats (-i <索引目錄> | <docs.jsonl>)
+  leansearch fetch <網址> [--links] [--json]   抓一個網頁，顯示標題、內文和連結
+  leansearch extract <檔案.html> [--base 網址] [--links] [--json]
+                                              解析本機 HTML 檔
   leansearch tokenize <文字…>                 顯示分詞結果
   leansearch version
 "
@@ -20,7 +24,7 @@ structure Args where
   flags : Array String := #[]
   pos : Array String := #[]
 
-def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk"]
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk", "--base", "--body"]
 
 partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
@@ -50,11 +54,19 @@ def loadDocs (paths : Array String) : IO (Array Doc) := do
     docs := docs ++ ds
   return dedupById docs
 
+/-- 有內文就從內文取摘要；沒有內文（--body none）就用 meta 裡的 description。 -/
+def docSnippet (d : Doc) (query : String) : String :=
+  if d.body.isEmpty then
+    match d.extra.getObjValAs? String "description" with
+    | .ok s => snippet s query
+    | .error _ => ""
+  else snippet d.body query
+
 def printHits (query : String) (hits : Array Hit) (docs : Array Doc) (json : Bool) : IO Unit := do
   if json then
     let arr := (hits.zip docs).map fun (h, d) =>
       Json.mkObj [("id", d.id), ("url", d.url), ("title", d.title),
-        ("score", toJson h.score), ("snippet", snippet d.body query)]
+        ("score", toJson h.score), ("snippet", docSnippet d query)]
     IO.println (Json.mkObj [("query", query), ("total", hits.size), ("hits", Json.arr arr)]).compress
   else
     if hits.isEmpty then IO.println s!"找不到「{query}」"
@@ -62,7 +74,7 @@ def printHits (query : String) (hits : Array Hit) (docs : Array Doc) (json : Boo
       let title := if d.title.isEmpty then d.id else d.title
       IO.println s!"{i}. {title}  ({fmtScore h.score})"
       unless d.url.isEmpty do IO.println s!"   {d.url}"
-      let sn := snippet d.body query
+      let sn := docSnippet d query
       unless sn.isEmpty do IO.println s!"   {sn}"
 
 def cmdIndex (a : Args) : IO UInt32 := do
@@ -70,13 +82,20 @@ def cmdIndex (a : Args) : IO UInt32 := do
   if a.pos.isEmpty then IO.eprintln "請給 JSONL 文件檔"; return 2
   let shards ← IO.ofExcept (a.nat "--shards")
   let chunk ← IO.ofExcept (a.nat "--chunk")
+  let body ← match a.opts["--body"]? with
+    | none => pure BodyMode.full
+    | some s => match BodyMode.parse? s with
+      | some m => pure m
+      | none => IO.eprintln s!"--body 要是 full、summary 或 none，收到 {s}"; return 2
   let t0 ← IO.monoMsNow
   let docs ← loadDocs a.pos
   let ix := Index.build docs
-  let info ← writeIndex ix out shards (chunk.getD 256)
+  let info ← writeIndex ix out shards (chunk.getD 256) body
   let t1 ← IO.monoMsNow
   let size ← dirSize out
-  IO.println s!"索引完成：{info.numDocs} 份文件、{info.numTerms} 個詞、{info.shards} 個分片，{size} 位元組，{t1 - t0} ms"
+  let docsSize ← dirSize (System.FilePath.mk out / "docs")
+  IO.println s!"索引完成：{info.numDocs} 份文件、{info.numTerms} 個詞、{info.shards} 個分片，{t1 - t0} ms"
+  IO.println s!"大小：共 {size} 位元組，其中文件庫 {docsSize}、索引 {size - docsSize}（內文：{body.toString}）"
   return 0
 
 def cmdSearch (a : Args) : IO UInt32 := do
@@ -107,6 +126,7 @@ def cmdStats (a : Args) : IO UInt32 := do
     IO.println s!"詞數：{ix.info.numTerms}"
     IO.println s!"postings 數：{← ix.countPostings}"
     IO.println s!"分片數：{ix.info.shards}"
+    IO.println s!"內文：{ix.info.body.toString}"
     IO.println s!"平均文件長度：{fmtScore (ix.info.stats.avgLen {})}"
     IO.println s!"索引大小：{← dirSize dir} 位元組"
   | none =>
@@ -118,12 +138,49 @@ def cmdStats (a : Args) : IO UInt32 := do
     IO.println s!"平均文件長度：{fmtScore ix.avgLen}"
   return 0
 
+def printPage (p : Page) (a : Args) : IO Unit := do
+  if a.has "--json" then
+    IO.println p.doc.toJson.compress
+  else
+    IO.println s!"標題：{p.doc.title}"
+    IO.println s!"網址：{p.doc.url}"
+    if p.noindex then IO.println "標記：noindex"
+    if p.nofollow then IO.println "標記：nofollow"
+    IO.println s!"內文：{p.doc.body.length} 字"
+    IO.println s!"連結：{p.links.size} 個"
+    IO.println "----"
+    IO.println (String.ofList (p.doc.body.toList.take 600))
+  if a.has "--links" then
+    for l in p.links do
+      IO.println s!"{l.url}\t{l.text}{if l.nofollow then " (nofollow)" else ""}"
+
+def cmdFetch (a : Args) : IO UInt32 := do
+  let some url := a.pos[0]? | IO.eprintln "請給網址"; return 2
+  let some u := Url.normalize? url | IO.eprintln s!"網址不合法：{url}"; return 2
+  let r ← curlFetch {} u
+  if let some e := r.error then IO.eprintln e; return 1
+  IO.eprintln s!"HTTP {r.status} {r.contentType} {r.finalUrl}"
+  match responseToPage r with
+  | some p => printPage p a; return (if r.ok then 0 else 1)
+  | none => IO.eprintln s!"不支援的內容型別：{r.contentType}"; return 1
+
+def cmdExtract (a : Args) : IO UInt32 := do
+  let some (path : String) := a.pos[0]? | IO.eprintln "請給 HTML 檔"; return 2
+  let html ← decodeUtf8Lossy <$> IO.FS.readBinFile (System.FilePath.mk path)
+  let base := a.opts["--base"]?.getD "file:///"
+  let r : Response := { url := base, status := 200, contentType := "text/html", body := html }
+  match responseToPage r with
+  | some p => printPage p a; return 0
+  | none => return 1
+
 def run (cmd : String) (rest : List String) : IO UInt32 := do
   let a ← IO.ofExcept (parseArgs rest)
   match cmd with
   | "index" => cmdIndex a
   | "search" => cmdSearch a
   | "stats" => cmdStats a
+  | "fetch" => cmdFetch a
+  | "extract" => cmdExtract a
   | _ => IO.eprint usage; return 2
 
 def main (args : List String) : IO UInt32 := do

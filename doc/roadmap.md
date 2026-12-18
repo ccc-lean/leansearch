@@ -41,10 +41,11 @@
 - CLI：`leansearch index <docs.jsonl> -o <dir>`、`leansearch search -i <dir> <查詢>`。
 - 量測索引大小與建索引速度。
 
-### v0.3 抓取與 HTML 解析
+### v0.3 抓取與 HTML 解析 ✅
 - 用 `curl` 抓網頁（逾時、大小上限、User-Agent、回應碼、Content-Type）。
 - HTML 轉純文字、抓 `<title>`、meta description、連結。
 - URL 正規化（相對路徑、`#` 片段、大小寫、預設埠）。
+- 建索引時可選內文存全文、只存摘要或不存（使用者要求，2026-12-18 加入）。
 
 ### v0.4 爬蟲
 - frontier（廣度優先、深度上限、頁數上限）、已看過的 URL 去重。

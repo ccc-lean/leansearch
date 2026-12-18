@@ -1,5 +1,24 @@
 # 變更紀錄
 
+## v0.3.0 (2026-12-18)
+
+抓網頁與 HTML 解析，加上內文存放選項。
+
+- `Url`：解析與正規化（小寫、去預設埠、去 `#`、處理 `.`/`..`）、相對網址解析；只收 http、https、file。
+- `Html`：HTML 轉純文字（去掉 script、style、註解、noscript 等），抓 `<title>`、meta description、meta robots（noindex/nofollow）、canonical、`<base>`、連結（含 `rel=nofollow`），解開 HTML 實體。
+- `Fetch`：用 `curl` 抓網頁（逾時、大小上限、轉址上限、User-Agent、額外標頭），回應轉成文件；不合法的 UTF-8 不會讓程式出錯。抓取函式可替換，測試用假的不連網。
+- CLI：`fetch <網址> [--links] [--json]`、`extract <檔案.html> [--base 網址]`。
+- `index --body full|summary|none`：內文存全文、只存開頭 300 字、或不存。倒排索引都用全文建，搜尋結果一樣。`--body none` 時摘要改用 meta 裡的 description。
+- 測試 126 個。
+
+量測（同一組 2 萬份合成文件，JSONL 28 MB）：
+
+| `--body` | 文件庫 | 索引 | 合計 |
+|---|---|---|---|
+| full | 29.6 MB | 11.1 MB | 40.8 MB |
+| summary | 7.8 MB | 11.1 MB | 18.9 MB |
+| none | 1.7 MB | 11.1 MB | 12.8 MB |
+
 ## v0.2.0 (2026-12-18)
 
 磁碟索引格式。
