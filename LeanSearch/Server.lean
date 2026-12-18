@@ -7,7 +7,7 @@ import LeanSearch.Net
 /-!
 # HTTP 搜尋 API
 
-一個很小的 HTTP/1.1 伺服器（只收 GET、HEAD，每次回應後關閉連線）。Linux 上用 epoll 工作執行緒（`c/net.c`），
+一個很小的 HTTP/1.1 伺服器（只收 GET、HEAD，每次回應後關閉連線）。Linux 上用 epoll 工作執行緒（`c/sys.c`），
 其他平台用 Lean 內建的 libuv TCP。
 
 | 路徑 | 回傳 |

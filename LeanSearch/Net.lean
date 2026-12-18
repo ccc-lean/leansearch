@@ -1,7 +1,7 @@
 /-!
 # Linux 網路（epoll）
 
-`c/net.c` 裡的 C 函式：監聽、epoll（EPOLLEXCLUSIVE）、非阻塞的 accept / recv / send。
+`c/sys.c` 裡的網路函式：監聽、epoll（EPOLLEXCLUSIVE）、非阻塞的 accept / recv / send。
 只有 Linux 上能用（`epollSupported` 是 `true`）；其他平台呼叫會丟錯誤，伺服器改走 libuv。
 -/
 

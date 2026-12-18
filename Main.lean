@@ -31,7 +31,7 @@ def usage : String := "leansearch " ++ LeanSearch.version ++ "
                                               有 --state 時可中斷後接著爬
   leansearch refresh <pages.jsonl…> -o <changed.jsonl> [--deleted <刪除清單.txt>] [--delay 毫秒] [--max N] [--quiet]
                                               用條件請求重新檢查爬過的頁面，輸出有變的、列出不見的
-  leansearch serve -i <索引目錄> [--port 8080] [--host 127.0.0.1] [--net epoll|uv] [--workers N] [--quiet]
+  leansearch serve -i <索引目錄> [--port 8080] [--host 127.0.0.1] [--net epoll|uv] [--workers N] [--no-watch] [--quiet]
                                               HTTP 搜尋 API：/search?q=、/doc?id=、/export?q=、/stats，/ 是搜尋頁
   leansearch export -i <索引目錄> [-o 輸出.jsonl] [--max N] [--boost stars] [查詢…]
                                               匯出網站用的精簡 JSONL（查詢空白就匯出全部）
@@ -402,15 +402,31 @@ def cmdServe (a : Args) : IO UInt32 := do
     | some d => indexStamp d
     | none => pure "")
   -- 索引目錄有變（例如 --add、compact）就重新開啟
-  let getEngine : IO Engine := do
+  let reload (dir : System.FilePath) : IO Engine := do
     let (e, stamp) ← ref.get
-    let some dir := a.opts["-i"]? | return e
     let now ← indexStamp dir
     if now == stamp then return e
     let e' ← Engine.ofMulti (← MultiIndex.openDir dir)
     ref.set (e', now)
     unless quiet do IO.eprintln s!"索引有更新，重新開啟：{e'.numDocs} 份文件"
     return e'
+  -- Linux 上用 inotify 在背景重新開啟；不能用時（或監看失敗）每個請求檢查一次修改時間
+  let watchOk ← IO.mkRef false
+  if let some dir := a.opts["-i"]? then
+    if Watch.supported && !a.has "--no-watch" then
+      watchOk.set true
+      let stop ← IO.mkRef false
+      let _ ← IO.asTask (prio := .dedicated) do
+        try
+          Watch.watchDir dir (discard <| reload dir) stop
+            (onError := fun err => unless quiet do IO.eprintln s!"重新開啟索引失敗，繼續用舊的：{err}")
+        catch err =>
+          unless quiet do IO.eprintln s!"無法監看索引目錄，改成每個請求檢查：{err}"
+          watchOk.set false
+  let getEngine : IO Engine := do
+    let some dir := a.opts["-i"]? | return (← ref.get).1
+    if ← watchOk.get then return (← ref.get).1
+    reload dir
   let backend ← match a.opts["--net"]?.getD "epoll" with
     | "epoll" => pure NetBackend.epoll
     | "uv" => pure NetBackend.uv

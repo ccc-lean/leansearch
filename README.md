@@ -7,7 +7,7 @@
 
 ## 建置
 
-需要 Lean 4（版本見 `lean-toolchain`）和系統的 C 編譯器（`cc`，編 `c/net.c` 用）。
+需要 Lean 4（版本見 `lean-toolchain`）和系統的 C 編譯器（`cc`，編 `c/sys.c` 用）。
 
 ```sh
 lake build            # 建出 .lake/build/bin/leansearch
@@ -191,7 +191,7 @@ curl 'http://127.0.0.1:8080/export?q=lean:4&max=100&boost=stars'   # 給 rupm �
 leansearch export -i idx -o packages.jsonl --boost stars           # 同上，命令列版
 ```
 
-瀏覽器打開 `http://127.0.0.1:8080/` 就是搜尋頁。索引用 `--add` 更新後，伺服器下一個請求會自動換新。
+瀏覽器打開 `http://127.0.0.1:8080/` 就是搜尋頁。索引用 `--add` 或 `compact` 更新後伺服器會自動換新：Linux 上用 inotify 在背景監看（約 0.2 秒後換新，`--no-watch` 關掉），其他平台在每個請求檢查索引檔的修改時間。
 
 Linux 上伺服器用 epoll 和固定數量的工作執行緒（`--workers N`，預設是核心數）；`--net uv` 或其他平台用 Lean 內建的 libuv，
 每個連線一個執行緒。4 核心、37,800 份文件時，epoll 版的 `/stats` 每秒約 65,000 次（libuv 約 4,100 次），
@@ -260,9 +260,10 @@ leansearch bench -i idx -r 3
 | `LeanSearch/Refresh.lean` | 用條件請求重新檢查爬過的頁面 |
 | `LeanSearch/Query.lean` | 查詢語法、條件過濾、片語與詞距加分、meta 加權 |
 | `LeanSearch/Server.lean` | HTTP 伺服器（Linux 用 epoll 工作執行緒，其他平台用 libuv）、`/search` `/doc` `/export` `/stats`、匯出格式 |
-| `LeanSearch/Net.lean` | `c/net.c` 的 Lean 介面：監聽、epoll、非阻塞讀寫、核心數 |
-| `c/net.c` | Linux 網路系統呼叫（epoll、accept4、recv、send）；其他平台只有空殼 |
+| `LeanSearch/Net.lean` | `c/sys.c` 的 Lean 介面：監聽、epoll、非阻塞讀寫、核心數 |
+| `LeanSearch/Watch.lean` | 用 inotify 監看索引目錄，有變動就呼叫重新開索引 |
+| `c/sys.c` | Linux 系統呼叫（epoll、accept4、recv、send、inotify）；其他平台只有空殼 |
 | `tests/fixtures/site/` | 測試用的本機假網站 |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |
-| `lakefile.lean` | 建置設定（含用系統 C 編譯器編 `c/net.c`） |
+| `lakefile.lean` | 建置設定（含用系統 C 編譯器編 `c/sys.c`） |

@@ -1309,7 +1309,60 @@ def testServer : TestM Unit := do
     | .ok () => pure ()
     | .error err => check s!"server stopped {tag}" false (toString err)
 
+/-- 等到 `cond` 成立，最多 `ms` 毫秒。 -/
+def waitUntil (ms : Nat) (cond : IO Bool) : IO Bool := do
+  let t0 ← IO.monoMsNow
+  while (← IO.monoMsNow) - t0 < ms do
+    if ← cond then return true
+    IO.sleep 20
+  cond
+
+def testWatch : TestM Unit := do
+  unless Watch.supported do return
+  let base ← IO.FS.createTempDir
+  let dir := base / "idx"
+  IO.FS.createDirAll dir
+  let count ← IO.mkRef 0
+  let stop ← IO.mkRef false
+  let t ← IO.asTask (Watch.watchDir dir (count.modify (· + 1)) stop (settleMs := 50)) (prio := .dedicated)
+  IO.sleep 100
+  checkEq "watch quiet" (← count.get) 0
+  IO.FS.writeFile (dir / "a.tmp") "x"
+  IO.FS.rename (dir / "a.tmp") (dir / "index.json")
+  check "watch rename" (← waitUntil 3000 do return (← count.get) ≥ 1)
+  -- 連續幾個變動只叫一次
+  let n0 ← count.get
+  for i in [0:5] do IO.FS.writeFile (dir / s!"f{i}") "y"
+  IO.sleep 400
+  checkEq "watch settle" ((← count.get) - n0) 1
+  -- 目錄整個刪掉再建回來
+  IO.FS.removeDirAll dir
+  IO.sleep 300
+  IO.FS.createDirAll dir
+  let n1 ← count.get
+  check "watch recreate" (← waitUntil 3000 do return (← count.get) > n1)
+  let n2 ← count.get
+  IO.FS.writeFile (dir / "g") "z"
+  check "watch after recreate" (← waitUntil 3000 do return (← count.get) > n2)
+  -- 目錄搬走、原路徑換成新目錄：要看新的
+  IO.FS.rename dir (base / "old")
+  IO.sleep 300
+  IO.FS.createDirAll dir
+  check "watch replaced" (← waitUntil 3000 do return (← count.get) > n2 + 1)
+  IO.sleep 400
+  let n3 ← count.get
+  IO.FS.writeFile (base / "old" / "h") "z"
+  IO.sleep 400
+  checkEq "watch ignores old dir" (← count.get) n3
+  IO.FS.writeFile (dir / "h") "z"
+  check "watch new dir" (← waitUntil 3000 do return (← count.get) > n3)
+  stop.set true
+  match ← IO.wait t with
+  | .ok () => check "watch stop" true
+  | .error err => check "watch stop" false (toString err)
+  IO.FS.removeDirAll base
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testRankHelpers; testColumns; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer).run {}
+  let ((), s) ← (do testTokenize; testDoc; testFastJson; testPar; testStream; testRankHelpers; testColumns; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup; testUrl; testHtml; testFetch; testGlob; testRobots; testCrawler; testCrawlConfig; testFixtureCrawl; testFilter; testTextLinks; testGitHub; testSegments; testRefresh; testQuery; testServer; testWatch).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

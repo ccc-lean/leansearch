@@ -1,5 +1,5 @@
-// leansearch 的 Linux 網路功能：監聽、epoll（EPOLLEXCLUSIVE）、非阻塞 accept/recv/send。
-// 不是 Linux 時只編出 ls_epoll_supported（回傳 false），其他函式丟錯誤，Lean 那邊改走 libuv。
+// leansearch 的 Linux 系統呼叫：監聽、epoll（EPOLLEXCLUSIVE）、非阻塞 accept/recv/send，以及 inotify。
+// 不是 Linux 時 ls_epoll_supported、ls_inotify_supported 回傳 false，其他函式丟錯誤，Lean 那邊改走 v1.x 的做法。
 #define _GNU_SOURCE
 #include <lean/lean.h>
 #include <errno.h>
@@ -134,8 +134,55 @@ LEAN_EXPORT lean_obj_res ls_close(uint32_t fd, lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
+// ---- inotify：監看索引目錄 ----
+#include <sys/inotify.h>
+#include <poll.h>
+
+LEAN_EXPORT uint8_t ls_inotify_supported(lean_obj_arg u) { (void)u; return 1; }
+
+LEAN_EXPORT lean_obj_res ls_inotify_init(lean_obj_arg w) {
+  int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  if (fd < 0) return io_err(errno);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+// 監看目錄本身：檔案寫完、搬進搬出、建立、刪除，以及目錄被刪或搬走。
+LEAN_EXPORT lean_obj_res ls_inotify_add(uint32_t fd, b_lean_obj_arg path, lean_obj_arg w) {
+  uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE |
+                  IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR;
+  int wd = inotify_add_watch((int)fd, lean_string_cstr(path), mask);
+  if (wd < 0) return io_err(errno);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+// 等最多 timeout 毫秒，回傳這段時間的事件（每個事件的 mask）；逾時是空陣列。
+LEAN_EXPORT lean_obj_res ls_inotify_wait(uint32_t fd, uint32_t timeout, lean_obj_arg w) {
+  struct pollfd p = { .fd = (int)fd, .events = POLLIN, .revents = 0 };
+  int r;
+  do { r = poll(&p, 1, (int)timeout); } while (r < 0 && errno == EINTR);
+  if (r < 0) return io_err(errno);
+  lean_object *arr = lean_alloc_array(0, 16);
+  if (r == 0) return lean_io_result_mk_ok(arr);
+  char buf[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
+  for (;;) {
+    ssize_t n = read((int)fd, buf, sizeof buf);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    for (char *q = buf; q < buf + n;) {
+      struct inotify_event *e = (struct inotify_event *)q;
+      arr = lean_array_push(arr, lean_box_uint32(e->mask));
+      q += sizeof(struct inotify_event) + e->len;
+    }
+  }
+  return lean_io_result_mk_ok(arr);
+}
+
 #else
 
+LEAN_EXPORT uint8_t ls_inotify_supported(lean_obj_arg u) { (void)u; return 0; }
+LEAN_EXPORT lean_obj_res ls_inotify_init(lean_obj_arg w) { return io_err(ENOSYS); }
+LEAN_EXPORT lean_obj_res ls_inotify_add(uint32_t fd, b_lean_obj_arg p, lean_obj_arg w) { return io_err(ENOSYS); }
+LEAN_EXPORT lean_obj_res ls_inotify_wait(uint32_t fd, uint32_t t, lean_obj_arg w) { return io_err(ENOSYS); }
 LEAN_EXPORT uint8_t ls_epoll_supported(lean_obj_arg u) { (void)u; return 0; }
 LEAN_EXPORT lean_obj_res ls_listen(b_lean_obj_arg h, uint16_t p, uint32_t b, lean_obj_arg w) { return io_err(ENOSYS); }
 LEAN_EXPORT lean_obj_res ls_epoll_create(lean_obj_arg w) { return io_err(ENOSYS); }
