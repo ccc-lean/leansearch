@@ -28,14 +28,14 @@
 
 ## 版本
 
-### v0.1 核心：分詞、倒排索引、BM25 搜尋
+### v0.1 核心：分詞、倒排索引、BM25 搜尋 ✅
 - 分詞器：英數字轉小寫切詞；中日韓文字切成單字加雙字（bigram）。
 - 讀入文件 JSONL，建立記憶體內的倒排索引。
 - BM25 排名，標題欄位加權。
 - CLI：`leansearch search <docs.jsonl> <查詢>`，顯示前 N 筆結果和摘要。
 - 單元測試（分詞、索引、排名）。
 
-### v0.2 磁碟索引格式
+### v0.2 磁碟索引格式 ✅
 - 二進位索引檔：詞典排序、postings 用 varint 加差值編碼。
 - 文件庫（doc store）分開存，搜尋時只讀需要的文件。
 - CLI：`leansearch index <docs.jsonl> -o <dir>`、`leansearch search -i <dir> <查詢>`。

@@ -4,76 +4,137 @@ open LeanSearch Lean
 
 def usage : String := "leansearch " ++ LeanSearch.version ++ "
 用法：
-  leansearch search <docs.jsonl> [-n 筆數] [--json] <查詢…>   搜尋文件
-  leansearch stats <docs.jsonl>                               顯示索引統計
-  leansearch tokenize <文字…>                                 顯示分詞結果
+  leansearch index <docs.jsonl…> -o <索引目錄> [--shards N] [--chunk N]
+                                              建立磁碟索引（同 id 以後面的為準）
+  leansearch search -i <索引目錄> [-n 筆數] [--json] <查詢…>
+  leansearch search <docs.jsonl> [-n 筆數] [--json] <查詢…>
+                                              搜尋（不建索引，直接讀 JSONL）
+  leansearch stats (-i <索引目錄> | <docs.jsonl>)
+  leansearch tokenize <文字…>                 顯示分詞結果
   leansearch version
 "
 
-structure SearchOpts where
-  limit : Nat := 10
-  json : Bool := false
-  words : Array String := #[]
+/-- 命令列參數：`-x 值` 形式的選項、`--旗標`，其餘是位置參數。 -/
+structure Args where
+  opts : Std.HashMap String String := {}
+  flags : Array String := #[]
+  pos : Array String := #[]
 
-partial def parseSearchOpts (args : List String) (o : SearchOpts := {}) : Except String SearchOpts :=
+def valueOpts : List String := ["-o", "-i", "-n", "--shards", "--chunk"]
+
+partial def parseArgs (args : List String) (a : Args := {}) : Except String Args :=
   match args with
-  | [] => .ok o
-  | "-n" :: n :: rest =>
-    match n.toNat? with
-    | some k => parseSearchOpts rest { o with limit := k }
-    | none => .error s!"-n 後面要接數字，收到 {n}"
-  | "--json" :: rest => parseSearchOpts rest { o with json := true }
-  | w :: rest => parseSearchOpts rest { o with words := o.words.push w }
+  | [] => .ok a
+  | k :: rest =>
+    if valueOpts.contains k then
+      match rest with
+      | v :: rest => parseArgs rest { a with opts := a.opts.insert k v }
+      | [] => .error s!"{k} 後面要接值"
+    else if k.startsWith "--" then parseArgs rest { a with flags := a.flags.push k }
+    else parseArgs rest { a with pos := a.pos.push k }
 
-def loadIndex (path : String) : IO Index := do
-  let (docs, errs) ← readJsonl path
-  for e in errs do IO.eprintln s!"略過 {path} {e}"
-  return Index.build docs
+def Args.nat (a : Args) (k : String) : Except String (Option Nat) :=
+  match a.opts[k]? with
+  | none => .ok none
+  | some v => match v.toNat? with
+    | some n => .ok (some n)
+    | none => .error s!"{k} 後面要接數字，收到 {v}"
 
-def cmdSearch (path : String) (args : List String) : IO UInt32 := do
-  let o ← match parseSearchOpts args with
-    | .ok o => pure o
-    | .error e => IO.eprintln e; return 2
-  let query := " ".intercalate o.words.toList
-  if query.isEmpty then
-    IO.eprintln "請給查詢字串"
-    return 2
-  let ix ← loadIndex path
-  let hits := ix.search query o.limit
-  if o.json then
-    let arr := hits.map fun h =>
-      let d := ix.docs[h.doc]!
+def Args.has (a : Args) (f : String) : Bool := a.flags.contains f
+
+def loadDocs (paths : Array String) : IO (Array Doc) := do
+  let mut docs := #[]
+  for p in paths do
+    let (ds, errs) ← readJsonl p
+    for e in errs do IO.eprintln s!"略過 {p} {e}"
+    docs := docs ++ ds
+  return dedupById docs
+
+def printHits (query : String) (hits : Array Hit) (docs : Array Doc) (json : Bool) : IO Unit := do
+  if json then
+    let arr := (hits.zip docs).map fun (h, d) =>
       Json.mkObj [("id", d.id), ("url", d.url), ("title", d.title),
         ("score", toJson h.score), ("snippet", snippet d.body query)]
     IO.println (Json.mkObj [("query", query), ("total", hits.size), ("hits", Json.arr arr)]).compress
   else
-    if hits.isEmpty then
-      IO.println s!"找不到「{query}」"
-    for h in hits, i in [1:hits.size+1] do
-      let d := ix.docs[h.doc]!
+    if hits.isEmpty then IO.println s!"找不到「{query}」"
+    for (h, d) in hits.zip docs, i in [1:hits.size+1] do
       let title := if d.title.isEmpty then d.id else d.title
       IO.println s!"{i}. {title}  ({fmtScore h.score})"
       unless d.url.isEmpty do IO.println s!"   {d.url}"
       let sn := snippet d.body query
       unless sn.isEmpty do IO.println s!"   {sn}"
+
+def cmdIndex (a : Args) : IO UInt32 := do
+  let some out := a.opts["-o"]? | IO.eprintln "請用 -o 指定索引目錄"; return 2
+  if a.pos.isEmpty then IO.eprintln "請給 JSONL 文件檔"; return 2
+  let shards ← IO.ofExcept (a.nat "--shards")
+  let chunk ← IO.ofExcept (a.nat "--chunk")
+  let t0 ← IO.monoMsNow
+  let docs ← loadDocs a.pos
+  let ix := Index.build docs
+  let info ← writeIndex ix out shards (chunk.getD 256)
+  let t1 ← IO.monoMsNow
+  let size ← dirSize out
+  IO.println s!"索引完成：{info.numDocs} 份文件、{info.numTerms} 個詞、{info.shards} 個分片，{size} 位元組，{t1 - t0} ms"
   return 0
 
-def cmdStats (path : String) : IO UInt32 := do
-  let ix ← loadIndex path
-  IO.println s!"文件數：{ix.numDocs}"
-  IO.println s!"詞數：{ix.postings.size}"
-  let np := ix.postings.fold (fun acc _ ps => acc + ps.size) 0
-  IO.println s!"postings 數：{np}"
-  IO.println s!"平均文件長度：{ix.avgLen}"
+def cmdSearch (a : Args) : IO UInt32 := do
+  let limit := (← IO.ofExcept (a.nat "-n")).getD 10
+  let json := a.has "--json"
+  match a.opts["-i"]? with
+  | some dir =>
+    let query := " ".intercalate a.pos.toList
+    if query.isEmpty then IO.eprintln "請給查詢字串"; return 2
+    let ix ← DiskIndex.openDir dir
+    let hits ← ix.search query limit
+    let docs ← ix.getDocs (hits.map (·.doc))
+    printHits query hits docs json
+  | none =>
+    let some path := a.pos[0]? | IO.eprint usage; return 2
+    let query := " ".intercalate (a.pos.extract 1 a.pos.size).toList
+    if query.isEmpty then IO.eprintln "請給查詢字串"; return 2
+    let ix := Index.build (← loadDocs #[path])
+    let hits := ix.search query limit
+    printHits query hits (hits.map fun h => ix.docs[h.doc]!) json
   return 0
+
+def cmdStats (a : Args) : IO UInt32 := do
+  match a.opts["-i"]? with
+  | some dir =>
+    let ix ← DiskIndex.openDir dir
+    IO.println s!"文件數：{ix.numDocs}"
+    IO.println s!"詞數：{ix.info.numTerms}"
+    IO.println s!"postings 數：{← ix.countPostings}"
+    IO.println s!"分片數：{ix.info.shards}"
+    IO.println s!"平均文件長度：{fmtScore (ix.info.stats.avgLen {})}"
+    IO.println s!"索引大小：{← dirSize dir} 位元組"
+  | none =>
+    let some path := a.pos[0]? | IO.eprint usage; return 2
+    let ix := Index.build (← loadDocs #[path])
+    IO.println s!"文件數：{ix.numDocs}"
+    IO.println s!"詞數：{ix.postings.size}"
+    IO.println s!"postings 數：{ix.postings.fold (fun acc _ ps => acc + ps.size) 0}"
+    IO.println s!"平均文件長度：{fmtScore ix.avgLen}"
+  return 0
+
+def run (cmd : String) (rest : List String) : IO UInt32 := do
+  let a ← IO.ofExcept (parseArgs rest)
+  match cmd with
+  | "index" => cmdIndex a
+  | "search" => cmdSearch a
+  | "stats" => cmdStats a
+  | _ => IO.eprint usage; return 2
 
 def main (args : List String) : IO UInt32 := do
-  match args with
-  | "search" :: path :: rest => cmdSearch path rest
-  | "stats" :: path :: _ => cmdStats path
-  | "tokenize" :: rest =>
-    IO.println (" | ".intercalate (tokenize (" ".intercalate rest)).toList)
-    return 0
-  | ["version"] | ["--version"] => IO.println LeanSearch.version; return 0
-  | ["help"] | ["--help"] | ["-h"] | [] => IO.print usage; return 0
-  | _ => IO.eprint usage; return 2
+  try
+    match args with
+    | "tokenize" :: rest =>
+      IO.println (" | ".intercalate (tokenize (" ".intercalate rest)).toList)
+      return 0
+    | ["version"] | ["--version"] => IO.println LeanSearch.version; return 0
+    | ["help"] | ["--help"] | ["-h"] | [] => IO.print usage; return 0
+    | cmd :: rest => run cmd rest
+  catch e =>
+    IO.eprintln s!"錯誤：{e}"
+    return 1

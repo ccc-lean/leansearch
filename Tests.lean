@@ -17,8 +17,8 @@ def check (name : String) (cond : Bool) (detail : String := "") : TestM Unit := 
     modify fun s => { s with failed := s.failed + 1 }
     IO.eprintln s!"FAIL {name} {detail}"
 
-def checkEq [BEq α] [ToString α] (name : String) (got want : α) : TestM Unit :=
-  check name (got == want) s!"got {got} want {want}"
+def checkEq [BEq α] [Repr α] (name : String) (got want : α) : TestM Unit :=
+  check name (got == want) s!"got {reprStr got} want {reprStr want}"
 
 def testTokenize : TestM Unit := do
   checkEq "ascii lower" (tokenize "Hello, World!") #["hello", "world"]
@@ -69,7 +69,7 @@ def testIndex : TestM Unit := do
   -- 分數遞減
   check "sorted" ((List.range (hs.size - 1)).all fun i => hs[i]!.score ≥ hs[i+1]!.score)
   -- idf：少見的詞分數高
-  check "idf" (ix.idf 1 > ix.idf 3)
+  check "idf" (idf 5 1 > idf 5 3)
 
 def testSnippet : TestM Unit := do
   checkEq "snippet mark" (snippet "Lean is great" "lean") "【Lean】 is great"
@@ -85,7 +85,70 @@ def testFmt : TestM Unit := do
   checkEq "fmt pad" (fmtScore 2.05) "2.050"
   checkEq "fmt zero" (fmtScore 0) "0.000"
 
+def testBinary : TestM Unit := do
+  let nums := #[0, 1, 127, 128, 300, 16383, 16384, 2^32, 2^60]
+  let b := nums.foldl (·.pushVarint ·) ByteArray.empty
+  let mut r : Reader := { data := b }
+  let mut got := #[]
+  for _ in nums do
+    match r.varint with
+    | some (n, r') => got := got.push n; r := r'
+    | none => pure ()
+  checkEq "varint roundtrip" got nums
+  check "varint end" r.atEnd
+  check "varint truncated" ((Reader.varint { data := ByteArray.mk #[0x80] }).isNone)
+  let sb := (ByteArray.empty.pushStr "搜尋 lean").pushStr ""
+  let rs : Reader := { data := sb }
+  checkEq "str" ((rs.str).map (·.1)) (some "搜尋 lean")
+  checkEq "str empty" ((rs.str >>= fun (_, r2) => r2.str).map (·.1)) (some "")
+  checkEq "fnv1a" (fnv1a "a") 0xe40c292c
+  let ps : Array Posting := #[⟨0, ⟨0, 0, 1⟩⟩, ⟨5, ⟨2, 0, 3⟩⟩, ⟨6, ⟨0, 1, 0⟩⟩, ⟨1000, ⟨0, 0, 7⟩⟩]
+  checkEq "postings roundtrip" (decodePostings (encodePostings ps) ps.size) (some ps)
+  let shard := encodeShard #[("alpha", #[ps[0]!]), ("beta", ps), ("gamma", #[ps[3]!])]
+  checkEq "shard hit" (lookupShard shard "beta" |>.toOption) (some ps)
+  checkEq "shard miss middle" (lookupShard shard "bb" |>.toOption) (some #[])
+  checkEq "shard miss end" (lookupShard shard "zzz" |>.toOption) (some #[])
+  checkEq "shard list" ((listShard shard).toOption.map (·.map (·.1))) (some #["alpha", "beta", "gamma"])
+  check "shard bad" (lookupShard (ByteArray.mk #[1, 2, 3]) "x" |>.toBool |> not)
+
+def testStore : TestM Unit := do
+  let base ← IO.FS.createTempDir
+  let dir := base / "ix"
+  let ix := Index.build sampleDocs
+  let info ← writeIndex ix dir (some 3) 2
+  checkEq "store numDocs" info.numDocs 5
+  let dix ← DiskIndex.openDir dir
+  checkEq "store docLen" dix.docLen ix.docLen
+  for q in ["lean", "theorem prover", "搜尋", "倒排索引", "search crawler lean", "python", "tomato egg"] do
+    let a := (ix.search q).map fun h => (h.doc, fmtScore h.score)
+    let b := (← dix.search q).map fun h => (h.doc, fmtScore h.score)
+    checkEq s!"store same results {q}" b a
+  for t in ["lean", "搜尋", "nope"] do
+    checkEq s!"store postings {t}" (← dix.postings t) (ix.postings.getD t #[])
+  let docs ← dix.getDocs #[4, 0, 3]
+  checkEq "store getDocs" (docs.map (·.id)) #["e", "a", "d"]
+  checkEq "store doc body" docs[2]!.body sampleDocs[3]!.body
+  checkEq "store doc tags" docs[0]!.tags #["misc"]
+  checkEq "store countPostings" (← dix.countPostings) (ix.postings.fold (fun acc _ ps => acc + ps.size) 0)
+  -- 重寫成較少分片，舊檔要清掉
+  let _ ← writeIndex (Index.build (sampleDocs.extract 0 2)) dir (some 1) 256
+  let dix ← DiskIndex.openDir dir
+  checkEq "store rewrite" dix.numDocs 2
+  checkEq "store rewrite shards" (← (dir / "terms").readDir).size 1
+  -- 非索引的非空目錄不寫
+  let other := base / "other"
+  IO.FS.createDirAll other
+  IO.FS.writeFile (other / "keep.txt") "x"
+  let r ← (writeIndex ix other).toBaseIO
+  check "store refuse" (match r with | .error _ => true | .ok _ => false)
+  check "store kept" (← (other / "keep.txt").pathExists)
+  IO.FS.removeDirAll base
+
+def testDedup : TestM Unit := do
+  let ds : Array Doc := #[{ id := "a", title := "1" }, { id := "b" }, { id := "a", title := "2" }]
+  checkEq "dedup" ((dedupById ds).map (·.title)) #["", "2"]
+
 def main : IO UInt32 := do
-  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt).run {}
+  let ((), s) ← (do testTokenize; testDoc; testIndex; testSnippet; testFmt; testBinary; testStore; testDedup).run {}
   IO.println s!"passed {s.passed}, failed {s.failed}"
   return if s.failed == 0 then 0 else 1

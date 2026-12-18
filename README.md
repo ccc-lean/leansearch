@@ -14,13 +14,24 @@ lake build            # 建出 .lake/build/bin/leansearch
 lake build tests && .lake/build/bin/tests
 ```
 
-## 使用（v0.1）
+## 使用
 
 文件格式是 JSONL，一行一份文件：
 
 ```json
 {"id": "github:leanprover/lean4", "url": "https://github.com/leanprover/lean4", "title": "lean4", "body": "…", "tags": ["lean4"], "meta": {"stars": 1}}
 ```
+
+建索引再搜尋：
+
+```sh
+leansearch index data/sample.jsonl -o idx
+leansearch search -i idx lean proof search
+leansearch search -i idx -n 3 --json 搜尋引擎
+leansearch stats -i idx
+```
+
+也可以不建索引，直接搜 JSONL（小資料用）：
 
 ```sh
 leansearch search data/sample.jsonl lean proof search
@@ -38,5 +49,7 @@ leansearch tokenize "Nat.add_comm 證明自然數"
 | `LeanSearch/Doc.lean` | 文件格式與 JSONL 讀取 |
 | `LeanSearch/Index.lean` | 倒排索引、BM25（標題與標籤加權） |
 | `LeanSearch/Snippet.lean` | 搜尋結果摘要與命中標示 |
+| `LeanSearch/Binary.lean` | varint、字串編碼、FNV-1a 雜湊 |
+| `LeanSearch/Store.lean` | 磁碟索引格式（分片詞典、文件塊） |
 | `Main.lean` | 命令列工具 |
 | `Tests.lean` | 測試 |
